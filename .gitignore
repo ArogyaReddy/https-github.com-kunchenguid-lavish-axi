@@ -5,4 +5,5 @@ coverage/
 .lavish-axi/
 .DS_Store
 *.log
+.superpowers/
 package-lock.json

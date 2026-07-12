@@ -117,6 +117,17 @@ test("chrome sandbox does not grant modal prompts", () => {
   assert.doesNotMatch(html, /sandbox="[^"]*allow-modals/);
 });
 
+test("createChromeHtml includes the thread-pane scaffold", () => {
+  const html = createChromeHtml({ key: "k", file: "/tmp/a.html", chat: [] });
+  assert.match(html, /id="chatPane"/);
+  assert.match(html, /id="threadPane"/);
+  assert.match(html, /id="threadBack"/);
+  assert.match(html, /id="backBadge"/);
+  assert.match(html, /id="threadChat"/);
+  assert.match(html, /id="threadInput"/);
+  assert.match(html, /id="threadSend"/);
+});
+
 test("artifact SDK uses a custom annotation card instead of browser prompts", () => {
   const js = createSdkJs("abc");
 
@@ -584,7 +595,8 @@ test("chrome bootstraps persisted chat history so missed replies still appear", 
 test("chrome client renders persisted chat history", async () => {
   const js = await chromeClientSource();
 
-  assert.match(js, /initialChat\.forEach/);
+  // Tasks 4+5 replaced initialChat.forEach(addChat) with syncChat(initialChat).
+  assert.match(js, /syncChat\(initialChat\)/);
 });
 
 test("chrome can sync persisted chat after the event stream reconnects", async () => {
@@ -602,13 +614,17 @@ test("chrome shows agent working state when a previous poll has released", async
   assert.match(js, /spinner/);
 });
 
-test("chrome disables sending only while working or ended", async () => {
+test("chrome disables sending only while ended, never while working (change #2)", async () => {
   const js = await chromeClientSource();
 
   assert.match(js, /let agentPresence = "waiting"/);
   assert.match(js, /function updateSendState\(\)/);
-  assert.match(js, /sendButton\.disabled = ended \|\| agentPresence === "working"/);
+  // Change #2: the Send button / chat input are gated only by `ended`, not by "working".
+  assert.match(js, /sendButton\.disabled = ended;/);
   assert.match(js, /sendAndEndButton\.disabled = sendButton\.disabled/);
+  assert.doesNotMatch(js, /sendButton\.disabled = ended \|\| agentPresence === "working"/);
+  // The sendQueued early-return guard must no longer block on "working" either.
+  assert.doesNotMatch(js, /if \(ended \|\| agentPresence === "working"\) return;/);
   assert.doesNotMatch(js, /hasContent/);
 });
 
@@ -1581,6 +1597,51 @@ test("an open SSE connection keeps the server alive past the idle timeout", asyn
   }
 });
 
+test("an /events SSE that disconnects during its setup await frees its slot and lets the server idle-shut-down (pre-await leak regression)", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "lavish-events-preawait-"));
+  const artifact = path.join(dir, "artifact.html");
+  await writeFile(artifact, "<!doctype html><html><body></body></html>");
+  const stateFile = path.join(dir, "state.json");
+  const server = await serve({
+    port: 0,
+    stateFile,
+    version: "9.9.9-test",
+    idleTimeoutMs: 1000,
+  });
+  const controller = new AbortController();
+  try {
+    const base = `http://127.0.0.1:${server.port}`;
+    const { key } = await openSession(base, artifact);
+
+    // Bloat state.json so the handler's findByKey await is wide enough to disconnect inside it.
+    const state = JSON.parse(await readFile(stateFile, "utf8"));
+    state.sessions[key].chat = Array.from({ length: 120000 }, (_, i) => ({
+      id: `m${i}`,
+      role: "agent",
+      text: `padding message ${i} that widens the state parse window for this regression test`,
+      ts: i,
+    }));
+    await writeFile(stateFile, JSON.stringify(state));
+
+    // Open the chrome SSE and drop it while its findByKey await is still in flight. The buggy path
+    // registered req.on("close") only after that await, so the sseClients slot and its listeners
+    // leaked and pinned the server alive forever (sseClients.size never returns to 0).
+    const sse = fetch(`${base}/events/${key}`, { signal: controller.signal }).catch(() => {});
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    controller.abort();
+    await sse;
+
+    // A leaked sseClients entry keeps sseClients.size > 0, so the idle timer can never arm; the fix
+    // frees the slot on the early disconnect so the server idles down as expected.
+    await expectDoneWithin(server, 4000);
+    await assert.rejects(() => fetch(`${base}/health`), /fetch failed|ECONNREFUSED/);
+  } finally {
+    controller.abort();
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("ending the last open session shuts the server down", async () => {
   const dir = await mkdtemp(path.join(tmpdir(), "lavish-serve-"));
   const artifact = path.join(dir, "artifact.html");
@@ -2479,6 +2540,49 @@ test("layout gate curtain reuses the ended overlay card styling", async () => {
   assert.match(noGateHtml, /"layoutGateEnabled":false/);
 });
 
+test("an open thread covers the chat composer instead of letting it paint through", async () => {
+  const css = await chromeCssSource();
+
+  // .composer is sticky with a z-index so it stays put above a long queue. The thread pane
+  // overlays the whole panel, so it must outrank the composer - otherwise the chat input and
+  // Send buttons paint on top of an open thread (they did, once these two changes met).
+  const composerZ = Number(css.match(/\.composer\s*\{[^}]*z-index:\s*(\d+)/s)[1]);
+  const threadZ = Number(css.match(/\.thread-pane\s*\{[^}]*z-index:\s*(\d+)/s)[1]);
+  assert.ok(threadZ > composerZ, `thread pane (z-index ${threadZ}) must outrank .composer (${composerZ})`);
+
+  // And the covered list is removed from the layout, so Tab cannot reach the hidden chat input.
+  assert.match(css, /\.panel\.thread-open\s+\.chat-pane\s*\{\s*display:\s*none;\s*\}/);
+});
+
+test("layout gate overlay is scoped to the artifact frame so it never covers the chat composer", async () => {
+  const html = createChromeHtml({ key: "abc", file: "/tmp/artifact.html" });
+  const css = await chromeCssSource();
+
+  // The gate overlay must be nested INSIDE the artifact .frame, not a viewport-level sibling
+  // that sits on top of the side panel where the composer (Send / chat input) lives. Otherwise
+  // the curtain that flags a broken layout also blocks the human from telling the agent about it.
+  const frameStart = html.indexOf('<div class="frame">');
+  const panelStart = html.indexOf('<aside class="panel">');
+  assert.ok(frameStart !== -1 && panelStart !== -1 && frameStart < panelStart);
+  const frameRegion = html.slice(frameStart, panelStart);
+  assert.ok(
+    frameRegion.includes('id="layoutGateOverlay"'),
+    "layoutGateOverlay must be nested inside the artifact .frame",
+  );
+  // The composer controls live in the panel, never inside the frame region.
+  assert.ok(!frameRegion.includes('id="chatInput"'), "chatInput must stay outside the frame");
+  assert.ok(!frameRegion.includes('id="send"'), "send button must stay outside the frame");
+
+  // Frame scoping only holds if the overlay is positioned within the frame (absolute, inset:0),
+  // not pinned to the viewport (fixed) where it would re-cover the panel.
+  assert.match(css, /\.layout-gate-overlay\{[^}]*position:absolute/);
+  assert.match(css, /\.layout-gate-overlay\{[^}]*inset:0/);
+  // The frame is the positioning + clipping context that geometrically contains the absolute
+  // overlay, so the curtain can never spill onto the panel regardless of z-index or hit-testing.
+  assert.match(css, /\.frame\{[^}]*position:relative/);
+  assert.match(css, /\.frame\{[^}]*overflow:hidden/);
+});
+
 test("annotation card queues prompt on Enter and inserts newline on Shift+Enter", () => {
   const js = createSdkJs("abc");
 
@@ -2505,6 +2609,431 @@ test("chrome client chat input sends on Enter and inserts newline on Shift+Enter
   assert.match(js, /event\.key === ["']Enter["'] && !event\.shiftKey/);
   assert.match(js, /event\.preventDefault\(\)/);
   assert.match(js, /sendQueued\(\)/);
+});
+
+async function openSession(base, artifact) {
+  const res = await fetch(`${base}/api/sessions`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ file: artifact }),
+  });
+  return res.json();
+}
+
+// Reads SSE frames from a fetch body stream until `predicate(frames)` is satisfied or it times out.
+async function collectSseFrames(body, predicate, timeoutMs = 2000) {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  const frames = [];
+  let buffer = "";
+  const deadline = Date.now() + timeoutMs;
+  try {
+    while (Date.now() < deadline) {
+      const remaining = Math.max(1, deadline - Date.now());
+      const { value, done } = await Promise.race([
+        reader.read(),
+        new Promise((resolve) => setTimeout(() => resolve({ value: undefined, done: false }), remaining)),
+      ]);
+      if (done) break;
+      if (value) buffer += decoder.decode(value, { stream: true });
+      let boundary;
+      while ((boundary = buffer.indexOf("\n\n")) !== -1) {
+        const raw = buffer.slice(0, boundary);
+        buffer = buffer.slice(boundary + 2);
+        let event = "message";
+        const dataLines = [];
+        for (const line of raw.split("\n")) {
+          if (line.startsWith(":")) continue;
+          if (line.startsWith("event:")) event = line.slice(6).trim();
+          else if (line.startsWith("data:")) dataLines.push(line.slice(5).replace(/^ /, ""));
+        }
+        if (dataLines.length > 0) frames.push({ event, data: JSON.parse(dataLines.join("\n")) });
+      }
+      if (predicate(frames)) break;
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
+  return frames;
+}
+
+test("GET /api/stream pushes each queued user message as its own SSE frame (change #1)", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "lavish-stream-"));
+  const artifact = path.join(dir, "artifact.html");
+  await writeFile(artifact, "<!doctype html><html><body></body></html>");
+  const server = await serve({ port: 0, stateFile: path.join(dir, "state.json"), version: "9.9.9-test" });
+  const controller = new AbortController();
+  try {
+    const base = `http://127.0.0.1:${server.port}`;
+    const { key } = await openSession(base, artifact);
+
+    const streamRes = await fetch(`${base}/api/stream?file=${encodeURIComponent(artifact)}`, {
+      headers: { accept: "text/event-stream" },
+      signal: controller.signal,
+    });
+    assert.equal(streamRes.status, 200);
+    assert.match(streamRes.headers.get("content-type") || "", /text\/event-stream/);
+
+    // Send two messages; each must arrive as a separate `message` frame without re-requesting.
+    for (const text of ["first message", "second message"]) {
+      await fetch(`${base}/api/${key}/prompts`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ prompts: [{ tag: "message", prompt: text }] }),
+      });
+    }
+
+    const frames = await collectSseFrames(
+      streamRes.body,
+      (all) => all.filter((f) => f.event === "message").length >= 2,
+    );
+    const messages = frames.filter((f) => f.event === "message");
+    assert.ok(messages.length >= 2, `expected >= 2 message frames, got ${messages.length}`);
+    const texts = messages.map((f) => f.data.prompts.find((p) => p.tag === "message")?.prompt);
+    assert.ok(texts.includes("first message"));
+    assert.ok(texts.includes("second message"));
+    // Each delivered message carries a stable id for threading (change #3).
+    assert.ok(messages.every((f) => typeof f.data.id === "string" && f.data.id.length > 0));
+  } finally {
+    controller.abort();
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("an open /api/stream connection reports presence as listening (folds in change #2)", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "lavish-stream-presence-"));
+  const artifact = path.join(dir, "artifact.html");
+  await writeFile(artifact, "<!doctype html><html><body></body></html>");
+  const server = await serve({ port: 0, stateFile: path.join(dir, "state.json"), version: "9.9.9-test" });
+  const controller = new AbortController();
+  try {
+    const base = `http://127.0.0.1:${server.port}`;
+    const { key } = await openSession(base, artifact);
+    const presence = await startPresenceStream(base, key);
+    assert.equal(await presence.next(), "waiting");
+    const streamRes = await fetch(`${base}/api/stream?file=${encodeURIComponent(artifact)}`, {
+      headers: { accept: "text/event-stream" },
+      signal: controller.signal,
+    });
+    assert.equal(streamRes.status, 200);
+    assert.equal(await presence.next(), "listening");
+    await presence.close();
+  } finally {
+    controller.abort();
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("GET /api/stream caps concurrent connections and frees the slot on disconnect (HIGH regression)", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "lavish-stream-cap-"));
+  const artifact = path.join(dir, "artifact.html");
+  await writeFile(artifact, "<!doctype html><html><body></body></html>");
+  const server = await serve({
+    port: 0,
+    stateFile: path.join(dir, "state.json"),
+    version: "9.9.9-test",
+    maxStreamClients: 2,
+  });
+  const base = `http://127.0.0.1:${server.port}`;
+  const controllers = [];
+  const openStream = () => {
+    const controller = new AbortController();
+    controllers.push(controller);
+    return fetch(`${base}/api/stream?file=${encodeURIComponent(artifact)}`, {
+      headers: { accept: "text/event-stream" },
+      signal: controller.signal,
+    });
+  };
+  try {
+    await openSession(base, artifact);
+
+    const first = await openStream();
+    const second = await openStream();
+    assert.equal(first.status, 200);
+    assert.equal(second.status, 200);
+
+    // A third stream exceeds the cap: rejected with 503 + Retry-After rather than another open SSE.
+    const third = await openStream();
+    assert.equal(third.status, 503);
+    assert.ok(third.headers.get("retry-after"), "rejected stream carries a Retry-After header");
+    await third.json().catch(() => {});
+
+    // Disconnecting an open stream must free its slot so a later stream is admitted again.
+    controllers[0].abort();
+    let admitted = null;
+    const deadline = Date.now() + 2000;
+    while (Date.now() < deadline) {
+      const res = await openStream();
+      if (res.status === 200) {
+        admitted = res;
+        break;
+      }
+      await res.json().catch(() => {});
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    assert.ok(admitted, "a slot frees up after a stream disconnects");
+  } finally {
+    for (const controller of controllers) controller.abort();
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a stream that disconnects during its setup awaits frees its slot (pre-await leak regression)", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "lavish-stream-preawait-"));
+  const artifact = path.join(dir, "artifact.html");
+  await writeFile(artifact, "<!doctype html><html><body></body></html>");
+  const stateFile = path.join(dir, "state.json");
+  const server = await serve({
+    port: 0,
+    stateFile,
+    version: "9.9.9-test",
+    maxStreamClients: 1,
+  });
+  const base = `http://127.0.0.1:${server.port}`;
+  const controllers = [];
+  const openStream = () => {
+    const controller = new AbortController();
+    controllers.push(controller);
+    return fetch(`${base}/api/stream?file=${encodeURIComponent(artifact)}`, {
+      headers: { accept: "text/event-stream" },
+      signal: controller.signal,
+    });
+  };
+  try {
+    const { key } = await openSession(base, artifact);
+
+    // Bloat state.json so every store read (findByKey) parses a large payload, holding the stream
+    // handler inside its initial awaits long enough for a disconnect to land there.
+    const state = JSON.parse(await readFile(stateFile, "utf8"));
+    state.sessions[key].chat = Array.from({ length: 120000 }, (_, i) => ({
+      id: `m${i}`,
+      role: "agent",
+      text: `padding message ${i} that widens the state parse window for this regression test`,
+      ts: i,
+    }));
+    await writeFile(stateFile, JSON.stringify(state));
+
+    // Open a stream and disconnect it while its findByKey await is still in flight. The buggy path
+    // registered req.on("close", cleanup) only AFTER those awaits, so the close fired with no
+    // listener; the handler then claimed the slot and never freed it.
+    const leakController = new AbortController();
+    controllers.push(leakController);
+    const leaked = fetch(`${base}/api/stream?file=${encodeURIComponent(artifact)}`, {
+      headers: { accept: "text/event-stream" },
+      signal: leakController.signal,
+    }).catch(() => {});
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    leakController.abort();
+    await leaked;
+
+    // With the slot leaked (maxStreamClients=1) no later stream can ever be admitted; the fix bails
+    // out before claiming the slot, so a fresh stream opens 200.
+    let admitted = null;
+    const deadline = Date.now() + 3000;
+    while (Date.now() < deadline) {
+      const res = await openStream();
+      if (res.status === 200) {
+        admitted = res;
+        break;
+      }
+      await res.json().catch(() => {});
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    assert.ok(admitted, "a stream that disconnects during setup must not leak its slot");
+  } finally {
+    for (const controller of controllers) controller.abort();
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("many concurrent /api/stream connections do not trip MaxListenersExceededWarning (HIGH regression)", async () => {
+  const warnings = [];
+  const onWarning = (warning) => warnings.push(warning);
+  process.on("warning", onWarning);
+  const dir = await mkdtemp(path.join(tmpdir(), "lavish-stream-listeners-"));
+  const artifact = path.join(dir, "artifact.html");
+  await writeFile(artifact, "<!doctype html><html><body></body></html>");
+  const server = await serve({
+    port: 0,
+    stateFile: path.join(dir, "state.json"),
+    version: "9.9.9-test",
+    maxStreamClients: 32,
+  });
+  const base = `http://127.0.0.1:${server.port}`;
+  const controllers = [];
+  try {
+    await openSession(base, artifact);
+    // Open more streams than Node's default 10-listener-per-event ceiling; each registers a
+    // "feedback" and an "ended" listener on the shared emitter.
+    const responses = await Promise.all(
+      Array.from({ length: 12 }, () => {
+        const controller = new AbortController();
+        controllers.push(controller);
+        return fetch(`${base}/api/stream?file=${encodeURIComponent(artifact)}`, {
+          headers: { accept: "text/event-stream" },
+          signal: controller.signal,
+        });
+      }),
+    );
+    for (const res of responses) assert.equal(res.status, 200);
+    await new Promise((resolve) => setImmediate(resolve));
+    const offenders = warnings.filter((warning) => warning && warning.name === "MaxListenersExceededWarning");
+    assert.equal(
+      offenders.length,
+      0,
+      `MaxListenersExceededWarning fired: ${offenders.map((w) => w.message).join("; ")}`,
+    );
+  } finally {
+    process.off("warning", onWarning);
+    for (const controller of controllers) controller.abort();
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("agent-reply broadcasts a message id and threads via reply_to (change #3)", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "lavish-thread-"));
+  const artifact = path.join(dir, "artifact.html");
+  await writeFile(artifact, "<!doctype html><html><body></body></html>");
+  const server = await serve({ port: 0, stateFile: path.join(dir, "state.json"), version: "9.9.9-test" });
+  try {
+    const base = `http://127.0.0.1:${server.port}`;
+    const { key } = await openSession(base, artifact);
+    const replyRes = await fetch(`${base}/api/${key}/agent-reply`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ text: "Here is the draft." }),
+    });
+    const replyBody = await replyRes.json();
+    assert.equal(replyBody.status, "sent");
+    assert.ok(typeof replyBody.id === "string" && replyBody.id.length > 0, "agent-reply returns the message id");
+
+    // A user message threaded under that id must persist the reply_to on the user chat entry.
+    await fetch(`${base}/api/${key}/prompts`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ prompts: [{ tag: "message", prompt: "Change the title", reply_to: replyBody.id }] }),
+    });
+    const sessionRes = await fetch(`${base}/session/${key}`);
+    assert.equal(sessionRes.status, 200);
+    const state = JSON.parse(await readFile(path.join(dir, "state.json"), "utf8"));
+    const chat = state.sessions[key].chat;
+    const userMsg = chat.find((m) => m.role === "user" && m.text === "Change the title");
+    assert.ok(userMsg, "user message persisted");
+    assert.equal(userMsg.reply_to, replyBody.id, "user message threaded under the agent message id");
+  } finally {
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("chrome client renders threaded model and thread composer (Tasks 4+5)", async () => {
+  const js = await chromeClientSource();
+  const css = await chromeCssSource();
+  const html = createChromeHtml({ key: "abc", file: "/tmp/artifact.html" });
+
+  // Tasks 4+5 replaced the flat replyToId model with a full threaded model.
+  assert.match(js, /const messagesById = new Map\(\)/);
+  assert.match(js, /function buildBubble\(/);
+  assert.match(js, /function renderChat\(\)/);
+  assert.match(js, /function openThread\(/);
+  assert.match(js, /function sendThreadReply\(\)/);
+  assert.match(js, /reply_to: safeReplyTo/);
+  assert.match(html, /id="threadReplyIndicator"/);
+  assert.match(css, /\.reply-button\{/);
+  assert.match(css, /\.reply-indicator\{/);
+});
+
+test("GET /api/stream?once=1 delivers exactly one user message and requeues the rest of the batch (HIGH regression)", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "lavish-stream-once-"));
+  const artifact = path.join(dir, "artifact.html");
+  await writeFile(artifact, "<!doctype html><html><body></body></html>");
+  const server = await serve({ port: 0, stateFile: path.join(dir, "state.json"), version: "9.9.9-test" });
+  const controller = new AbortController();
+  try {
+    const base = `http://127.0.0.1:${server.port}`;
+    const { key } = await openSession(base, artifact);
+
+    // Queue two messages BEFORE the once stream opens so they form a single batch.
+    for (const text of ["first", "second"]) {
+      await fetch(`${base}/api/${key}/prompts`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ prompts: [{ tag: "message", prompt: text }] }),
+      });
+    }
+
+    const streamRes = await fetch(`${base}/api/stream?file=${encodeURIComponent(artifact)}&once=1`, {
+      headers: { accept: "text/event-stream" },
+      signal: controller.signal,
+    });
+    assert.equal(streamRes.status, 200);
+    const frames = await collectSseFrames(streamRes.body, (all) => all.some((f) => f.event === "message"));
+    const messages = frames.filter((f) => f.event === "message");
+    assert.equal(messages.length, 1, "once stream delivers exactly one user message");
+    assert.equal(messages[0].data.prompts.find((p) => p.tag === "message").prompt, "first");
+
+    // The second message must NOT be lost: a later poll still delivers it.
+    const poll = await fetch(`${base}/api/poll?file=${encodeURIComponent(artifact)}&timeoutMs=2000`);
+    const body = await poll.json();
+    assert.equal(body.status, "feedback");
+    assert.equal(body.prompts.find((p) => p.tag === "message").prompt, "second");
+  } finally {
+    controller.abort();
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("two concurrent streams on one session deliver each message exactly once (atomic take)", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "lavish-stream-dup-"));
+  const artifact = path.join(dir, "artifact.html");
+  await writeFile(artifact, "<!doctype html><html><body></body></html>");
+  const server = await serve({
+    port: 0,
+    stateFile: path.join(dir, "state.json"),
+    version: "9.9.9-test",
+    maxStreamClients: 4,
+  });
+  const controllers = [];
+  const openStream = () => {
+    const controller = new AbortController();
+    controllers.push(controller);
+    return fetch(`http://127.0.0.1:${server.port}/api/stream?file=${encodeURIComponent(artifact)}`, {
+      headers: { accept: "text/event-stream" },
+      signal: controller.signal,
+    });
+  };
+  const countMessages = (frames) =>
+    frames.filter((f) => f.event === "message" && (f.data.prompts || []).some((p) => p.tag === "message")).length;
+  try {
+    const base = `http://127.0.0.1:${server.port}`;
+    const { key } = await openSession(base, artifact);
+    const [a, b] = await Promise.all([openStream(), openStream()]);
+    assert.equal(a.status, 200);
+    assert.equal(b.status, 200);
+
+    await fetch(`${base}/api/${key}/prompts`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ prompts: [{ tag: "message", prompt: "only once" }] }),
+    });
+
+    // Atomic takeFeedback means exactly one of the two streams delivers the message — never both.
+    const [framesA, framesB] = await Promise.all([
+      collectSseFrames(a.body, (all) => countMessages(all) >= 1, 1000),
+      collectSseFrames(b.body, (all) => countMessages(all) >= 1, 1000),
+    ]);
+    assert.equal(countMessages(framesA) + countMessages(framesB), 1, "delivered exactly once across both streams");
+  } finally {
+    for (const controller of controllers) controller.abort();
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 async function startFakeHtmlApp(requests, responseBody = null) {

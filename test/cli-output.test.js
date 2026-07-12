@@ -28,6 +28,7 @@ import {
   createShareOutput,
   createUserEndedOpenOutput,
   detectInvokingAgent,
+  drainSseBuffer,
   fetchJson,
   getCommandHelp,
   normalizeArgv,
@@ -44,6 +45,7 @@ import {
   shouldRestartServer,
   startPollWaitReporter,
   stopCommand,
+  streamMessageRecord,
   telemetryCommandName,
   VERSION,
 } from "../src/cli.js";
@@ -1799,6 +1801,59 @@ test("stop command reports when no server is running", async () => {
   }
 });
 
+test("streamMessageRecord marks a user-message frame deliverable (MEDIUM regression)", () => {
+  const { record, isUserMessage } = streamMessageRecord({
+    id: "msg-1",
+    prompts: [{ tag: "message", prompt: "make the header bigger", id: "msg-1" }],
+    dom_snapshot: "snap",
+  });
+  assert.equal(isUserMessage, true);
+  assert.equal(record.type, "message");
+  assert.equal(record.text, "make the header bigger");
+  assert.equal(record.id, "msg-1");
+});
+
+test("streamMessageRecord does NOT treat a layout-warning-only frame as a user message (MEDIUM regression)", () => {
+  // A feedback-only batch (no message-tagged prompt) must still be emitted so the agent sees the
+  // warnings, but it is not a delivered user message and must not satisfy/terminate --once.
+  const { record, isUserMessage } = streamMessageRecord({
+    prompts: [],
+    layout_warnings: [{ selector: "html", kind: "page-horizontal-overflow", severity: "error" }],
+  });
+  assert.equal(isUserMessage, false);
+  assert.equal(record.type, "feedback");
+  assert.equal(record.text, "");
+  assert.deepEqual(record.layout_warnings, [{ selector: "html", kind: "page-horizontal-overflow", severity: "error" }]);
+});
+
+test("streamMessageRecord does NOT treat an annotation-only frame as a user message (MEDIUM regression)", () => {
+  const { isUserMessage } = streamMessageRecord({
+    prompts: [{ tag: "h1", prompt: "tighten this", selector: "h1", text: "Title" }],
+  });
+  assert.equal(isUserMessage, false);
+});
+
+test("drainSseBuffer emits every complete buffered frame, even after the handler signals stop (I1 regression)", () => {
+  // Under --once the handler sets stop on the first user message. A multi-message batch that
+  // arrived in one read must still be fully emitted, not truncated at the first frame.
+  const handled = [];
+  const onFrame = (event, data) => handled.push({ event, data });
+  const buffer = `event: message\ndata: {"n":1}\n\nevent: message\ndata: {"n":2}\n\n`;
+  const rest = drainSseBuffer(buffer, onFrame);
+  assert.equal(handled.length, 2, "both buffered frames are emitted, not just the first");
+  assert.equal(handled[0].data, '{"n":1}');
+  assert.equal(handled[1].data, '{"n":2}');
+  assert.equal(rest, "", "no complete frame is left unprocessed");
+});
+
+test("drainSseBuffer returns a trailing partial frame for the next read (I1 regression)", () => {
+  const handled = [];
+  const rest = drainSseBuffer(`event: message\ndata: {"n":1}\n\nevent: mess`, (event, data) =>
+    handled.push({ event, data }),
+  );
+  assert.equal(handled.length, 1);
+  assert.equal(rest, "event: mess", "the incomplete frame is preserved");
+});
 async function startFakeHtmlApp(requests) {
   const server = createServer((req, res) => {
     let raw = "";

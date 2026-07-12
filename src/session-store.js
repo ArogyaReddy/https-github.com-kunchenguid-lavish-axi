@@ -5,179 +5,285 @@ import path from "node:path";
 import { normalizeMermaidNodeTarget } from "./mermaid-node.js";
 import { EXCALIDRAW_SCENE_TARGET_TYPE, normalizeExcalidrawSceneTarget } from "./whiteboard-core.js";
 
+const noop = () => {};
+
 export class SessionStore {
   constructor(file) {
     this.file = file;
+    // All sessions live in one JSON file that every operation reads in full, edits, and writes
+    // back. Without serialization a stream drain (takeFeedback) and a concurrent always-on Send
+    // (queuePrompts) can interleave their read-modify-write windows and drop or duplicate user
+    // messages. Chain every file-touching operation through this queue so they run one at a time.
+    // The queue is store-global rather than per-session key because the whole file is the unit of
+    // read/write — two different keys would still clobber each other's slice on a shared write.
+    this.queue = Promise.resolve();
+  }
+
+  // Run `operation` with exclusive access to the state file. Operations run in call order; a
+  // rejection in one does not break the chain for the next.
+  /**
+   * @template T
+   * @param {() => Promise<T>} operation
+   * @returns {Promise<T>}
+   */
+  withLock(operation) {
+    const result = this.queue.then(operation, operation);
+    this.queue = result.then(noop, noop);
+    return result;
   }
 
   async listSessions() {
-    const state = await this.readState();
-    return Object.values(state.sessions).sort((a, b) => a.file.localeCompare(b.file));
+    return this.withLock(async () => {
+      const state = await this.readState();
+      return Object.values(state.sessions).sort((a, b) => a.file.localeCompare(b.file));
+    });
   }
 
   async findByFile(file) {
-    const absolute = await canonicalFile(file);
-    const state = await this.readState();
-    return state.sessions[sessionKey(absolute)] || null;
+    return this.withLock(async () => {
+      const absolute = await canonicalFile(file);
+      const state = await this.readState();
+      return state.sessions[sessionKey(absolute)] || null;
+    });
   }
 
   async findByKey(key) {
-    const state = await this.readState();
-    return state.sessions[key] || null;
+    return this.withLock(async () => {
+      const state = await this.readState();
+      return state.sessions[key] || null;
+    });
   }
 
   async upsertSession(file, url) {
-    const absolute = await canonicalFile(file);
-    const key = sessionKey(absolute);
-    const state = await this.readState();
-    const existing = state.sessions[key] || {};
-    const existingPrompts = existing.prompts || [];
-    const existingStatus = existing.status === "ended" ? "open" : existing.status || "open";
-    const session = {
-      key,
-      file: absolute,
-      url,
-      status: existingStatus === "feedback" && existingPrompts.length === 0 ? "open" : existingStatus,
-      pending_prompts: existing.pending_prompts || 0,
-      prompts: existingPrompts,
-      layout_warnings: [],
-      delivered_layout_warning_keys: existing.delivered_layout_warning_keys || [],
-      dom_snapshot: existing.dom_snapshot || "",
-      chat: existing.chat || [],
-      updated_at: new Date().toISOString(),
-    };
-    state.sessions[key] = session;
-    await this.writeState(state);
-    return session;
+    return this.withLock(async () => {
+      const absolute = await canonicalFile(file);
+      const key = sessionKey(absolute);
+      const state = await this.readState();
+      const existing = state.sessions[key] || {};
+      const existingPrompts = existing.prompts || [];
+      const existingStatus = existing.status === "ended" ? "open" : existing.status || "open";
+      const session = {
+        key,
+        file: absolute,
+        url,
+        status: existingStatus === "feedback" && existingPrompts.length === 0 ? "open" : existingStatus,
+        pending_prompts: existing.pending_prompts || 0,
+        prompts: existingPrompts,
+        layout_warnings: [],
+        delivered_layout_warning_keys: existing.delivered_layout_warning_keys || [],
+        dom_snapshot: existing.dom_snapshot || "",
+        chat: existing.chat || [],
+        updated_at: new Date().toISOString(),
+      };
+      state.sessions[key] = session;
+      await this.writeState(state);
+      return session;
+    });
   }
 
   async queuePrompts(key, payload) {
-    const state = await this.readState();
-    const session = state.sessions[key];
-    if (!session) {
-      return null;
-    }
-    const prompts = Array.isArray(payload.prompts) ? payload.prompts : [];
-    const shouldEndSession = Boolean(payload.endSession || payload.end_session);
-    const alreadyEnded = session.status === "ended";
-    const normalizedPrompts = prompts.map(normalizePrompt);
-    const userMessages = normalizedPrompts
-      .filter((prompt) => prompt.tag === "message" && prompt.prompt)
-      .map((prompt) => ({ role: "user", text: prompt.prompt, at: new Date().toISOString() }));
-    session.prompts = [...(session.prompts || []), ...normalizedPrompts];
-    session.chat = [...(session.chat || []), ...userMessages];
-    session.pending_prompts = session.prompts.length;
-    session.dom_snapshot = String(payload.domSnapshot || payload.dom_snapshot || "");
-    session.status = shouldEndSession || alreadyEnded ? "ended" : "feedback";
-    if (shouldEndSession) session.ended_by = "user";
-    session.updated_at = new Date().toISOString();
-    await this.writeState(state);
-    return session;
+    return this.withLock(async () => {
+      const state = await this.readState();
+      const session = state.sessions[key];
+      if (!session) {
+        return null;
+      }
+      const prompts = Array.isArray(payload.prompts) ? payload.prompts : [];
+      const shouldEndSession = Boolean(payload.endSession || payload.end_session);
+      const alreadyEnded = session.status === "ended";
+      // Message ids and reply targets are server-owned (change #3): always mint the id here so a
+      // caller can't forge or duplicate one through the unauthenticated local API, and drop any
+      // reply_to that doesn't point at a message already in this session's transcript so threads
+      // can't be spoofed. The id is mutated in place so it persists onto session.prompts for the
+      // agent, the user's chat entry, and as a future reply_to target.
+      const knownMessageIds = new Set((session.chat || []).map((entry) => entry.id).filter(Boolean));
+      const normalizedPrompts = prompts.map(normalizePrompt).map((prompt) => {
+        if (prompt.tag === "message" && prompt.prompt) prompt.id = newMessageId();
+        if (prompt.reply_to && !knownMessageIds.has(prompt.reply_to)) delete prompt.reply_to;
+        return prompt;
+      });
+      const userMessages = normalizedPrompts
+        .filter((prompt) => prompt.tag === "message" && prompt.prompt)
+        .map((prompt) => ({
+          role: "user",
+          text: prompt.prompt,
+          at: new Date().toISOString(),
+          id: prompt.id,
+          ...(prompt.reply_to ? { reply_to: prompt.reply_to } : {}),
+        }));
+      session.prompts = [...(session.prompts || []), ...normalizedPrompts];
+      session.chat = [...(session.chat || []), ...userMessages];
+      session.pending_prompts = session.prompts.length;
+      session.dom_snapshot = String(payload.domSnapshot || payload.dom_snapshot || "");
+      session.status = shouldEndSession || alreadyEnded ? "ended" : "feedback";
+      if (shouldEndSession) session.ended_by = "user";
+      session.updated_at = new Date().toISOString();
+      await this.writeState(state);
+      return session;
+    });
   }
 
   async recordLayoutWarnings(key, payload) {
-    const state = await this.readState();
-    const session = state.sessions[key];
-    if (!session) {
-      return null;
-    }
-    const deliveredWarningKeys = session.delivered_layout_warning_keys || [];
-    const deliveredKeys = new Set(deliveredWarningKeys);
-    const layoutWarnings = normalizeLayoutWarnings(
-      payload.layout_warnings || payload.layoutWarnings || [],
-      deliveredKeys,
-    );
-    const activeWarningKeys = new Set(layoutWarnings.map(layoutWarningKey));
-    const nextDeliveredWarningKeys = deliveredWarningKeys.filter((key) => activeWarningKeys.has(key)).slice(-200);
-    const deliveredKeysChanged =
-      nextDeliveredWarningKeys.length !== deliveredWarningKeys.length ||
-      nextDeliveredWarningKeys.some((key, index) => key !== deliveredWarningKeys[index]);
-    const previousSignature = JSON.stringify(session.layout_warnings || []);
-    const nextSignature = JSON.stringify(layoutWarnings);
-    const warningsChanged = previousSignature !== nextSignature;
-    if (!warningsChanged && !deliveredKeysChanged) {
-      return { session, changed: false, hasWarnings: layoutWarnings.length > 0 };
-    }
-    session.layout_warnings = layoutWarnings;
-    session.delivered_layout_warning_keys = nextDeliveredWarningKeys;
-    if (layoutWarnings.length > 0 && session.status !== "ended") {
-      session.status = "feedback";
-    } else if ((session.prompts || []).length === 0 && session.status !== "ended") {
-      session.status = "open";
-    }
-    session.updated_at = new Date().toISOString();
-    await this.writeState(state);
-    return { session, changed: warningsChanged, hasWarnings: layoutWarnings.length > 0 };
+    return this.withLock(async () => {
+      const state = await this.readState();
+      const session = state.sessions[key];
+      if (!session) {
+        return null;
+      }
+      const deliveredWarningKeys = session.delivered_layout_warning_keys || [];
+      const deliveredKeys = new Set(deliveredWarningKeys);
+      const layoutWarnings = normalizeLayoutWarnings(
+        payload.layout_warnings || payload.layoutWarnings || [],
+        deliveredKeys,
+      );
+      const activeWarningKeys = new Set(layoutWarnings.map(layoutWarningKey));
+      const nextDeliveredWarningKeys = deliveredWarningKeys.filter((key) => activeWarningKeys.has(key)).slice(-200);
+      const deliveredKeysChanged =
+        nextDeliveredWarningKeys.length !== deliveredWarningKeys.length ||
+        nextDeliveredWarningKeys.some((key, index) => key !== deliveredWarningKeys[index]);
+      const previousSignature = JSON.stringify(session.layout_warnings || []);
+      const nextSignature = JSON.stringify(layoutWarnings);
+      const warningsChanged = previousSignature !== nextSignature;
+      if (!warningsChanged && !deliveredKeysChanged) {
+        return { session, changed: false, hasWarnings: layoutWarnings.length > 0 };
+      }
+      session.layout_warnings = layoutWarnings;
+      session.delivered_layout_warning_keys = nextDeliveredWarningKeys;
+      if (layoutWarnings.length > 0 && session.status !== "ended") {
+        session.status = "feedback";
+      } else if ((session.prompts || []).length === 0 && session.status !== "ended") {
+        session.status = "open";
+      }
+      session.updated_at = new Date().toISOString();
+      await this.writeState(state);
+      return { session, changed: warningsChanged, hasWarnings: layoutWarnings.length > 0 };
+    });
   }
 
   async takeFeedback(key) {
-    const state = await this.readState();
-    const session = state.sessions[key];
-    if (!session) {
-      return { status: "missing" };
-    }
-    // Prompts queued before the session ended (a browser send-and-end) must still reach the
-    // agent, so deliver them before reporting the ended state; the next poll then sees ended.
-    const prompts = session.prompts || [];
-    const layoutWarnings = session.layout_warnings || [];
-    const alreadyEnded = session.status === "ended";
-    if (prompts.length === 0 && layoutWarnings.length === 0) {
-      return alreadyEnded ? { status: "ended", ended_by: session.ended_by } : { status: "waiting" };
-    }
-    const result = {
-      status: "feedback",
-      dom_snapshot: session.dom_snapshot || "",
-      prompts,
-      ...(layoutWarnings.length > 0 ? { layout_warnings: layoutWarnings } : {}),
-      // This is the final delivery before the session shows as ended - flag it so the agent
-      // knows not to expect (or force) a reopened browser afterward.
-      ...(alreadyEnded ? { session_ended: true, ended_by: session.ended_by } : {}),
-    };
-    session.prompts = [];
-    session.layout_warnings = [];
-    session.pending_prompts = 0;
-    session.dom_snapshot = "";
-    if (layoutWarnings.length > 0) {
-      const deliveredKeys = new Set(session.delivered_layout_warning_keys || []);
-      for (const warning of layoutWarnings) deliveredKeys.add(layoutWarningKey(warning));
-      session.delivered_layout_warning_keys = [...deliveredKeys].slice(-200);
-    }
-    if (!alreadyEnded) {
-      session.status = "open";
-    }
-    session.updated_at = new Date().toISOString();
-    await this.writeState(state);
-    return result;
+    return this.withLock(async () => {
+      const state = await this.readState();
+      const session = state.sessions[key];
+      if (!session) {
+        return { status: "missing" };
+      }
+      // Prompts queued before the session ended (a browser send-and-end) must still reach the
+      // agent, so deliver them before reporting the ended state; the next poll then sees ended.
+      const prompts = session.prompts || [];
+      const layoutWarnings = session.layout_warnings || [];
+      const alreadyEnded = session.status === "ended";
+      if (prompts.length === 0 && layoutWarnings.length === 0) {
+        return alreadyEnded ? { status: "ended", ended_by: session.ended_by } : { status: "waiting" };
+      }
+      const result = {
+        status: "feedback",
+        dom_snapshot: session.dom_snapshot || "",
+        prompts,
+        ...(layoutWarnings.length > 0 ? { layout_warnings: layoutWarnings } : {}),
+        // This is the final delivery before the session shows as ended - flag it so the agent
+        // knows not to expect (or force) a reopened browser afterward.
+        ...(alreadyEnded ? { session_ended: true, ended_by: session.ended_by } : {}),
+      };
+      session.prompts = [];
+      session.layout_warnings = [];
+      session.pending_prompts = 0;
+      session.dom_snapshot = "";
+      if (layoutWarnings.length > 0) {
+        const deliveredKeys = new Set(session.delivered_layout_warning_keys || []);
+        for (const warning of layoutWarnings) deliveredKeys.add(layoutWarningKey(warning));
+        session.delivered_layout_warning_keys = [...deliveredKeys].slice(-200);
+      }
+      if (!alreadyEnded) {
+        session.status = "open";
+      }
+      session.updated_at = new Date().toISOString();
+      await this.writeState(state);
+      return result;
+    });
+  }
+
+  // Restore a batch the stream took (via takeFeedback) but couldn't deliver because the client
+  // dropped mid-drain, so the next stream/poll still gets it (C1 deliver-then-restore). takeFeedback
+  // is atomic — it clears the whole batch — so the stream never double-delivers under concurrent
+  // consumers and requeue never has to reason about a partial prefix. Prompts are prepended ahead of
+  // anything queued meanwhile (order preserved). Layout warnings and dom_snapshot are restored only
+  // when nothing fresher arrived: they are replace-semantics (a newer browser report wins), so we
+  // never clobber a fresh report with a stale restore.
+  async requeueFeedback(key, batch) {
+    return this.withLock(async () => {
+      const state = await this.readState();
+      const session = state.sessions[key];
+      if (!session) {
+        return null;
+      }
+      const prompts = Array.isArray(batch?.prompts) ? batch.prompts : [];
+      const layoutWarnings = Array.isArray(batch?.layout_warnings) ? batch.layout_warnings : [];
+      if (prompts.length > 0) {
+        session.prompts = [...prompts, ...(session.prompts || [])];
+      }
+      if (layoutWarnings.length > 0 && (session.layout_warnings || []).length === 0) {
+        session.layout_warnings = layoutWarnings;
+      }
+      if (batch?.dom_snapshot && !session.dom_snapshot) {
+        session.dom_snapshot = String(batch.dom_snapshot);
+      }
+      session.pending_prompts = (session.prompts || []).length;
+      if (
+        session.status !== "ended" &&
+        ((session.prompts || []).length > 0 || (session.layout_warnings || []).length > 0)
+      ) {
+        session.status = "feedback";
+      }
+      session.updated_at = new Date().toISOString();
+      await this.writeState(state);
+      return session;
+    });
   }
 
   // `endedBy` distinguishes a human ending review from the browser chrome ("user") from an
   // agent explicitly closing the loop via `lavish-axi end` ("agent"). Only a user-initiated end
   // blocks a plain reopen - see `SessionStore` callers in server.js.
   async endSession(key, endedBy = "agent") {
-    const state = await this.readState();
-    const session = state.sessions[key];
-    if (!session) {
-      return null;
-    }
-    const existingEndedBy = session.status === "ended" ? session.ended_by : undefined;
-    const nextEndedBy = endedBy === "user" || existingEndedBy === "user" ? "user" : "agent";
-    session.status = "ended";
-    session.ended_by = nextEndedBy;
-    session.updated_at = new Date().toISOString();
-    await this.writeState(state);
-    return session;
+    return this.withLock(async () => {
+      const state = await this.readState();
+      const session = state.sessions[key];
+      if (!session) {
+        return null;
+      }
+      const existingEndedBy = session.status === "ended" ? session.ended_by : undefined;
+      const nextEndedBy = endedBy === "user" || existingEndedBy === "user" ? "user" : "agent";
+      session.status = "ended";
+      session.ended_by = nextEndedBy;
+      session.updated_at = new Date().toISOString();
+      await this.writeState(state);
+      return session;
+    });
   }
 
-  async addAgentReply(key, text) {
-    const state = await this.readState();
-    const session = state.sessions[key];
-    if (!session) {
-      return null;
-    }
-    session.chat = [...(session.chat || []), { role: "agent", text: String(text || ""), at: new Date().toISOString() }];
-    session.updated_at = new Date().toISOString();
-    await this.writeState(state);
-    return session;
+  async addAgentReply(key, text, options = {}) {
+    return this.withLock(async () => {
+      const state = await this.readState();
+      const session = state.sessions[key];
+      if (!session) {
+        return null;
+      }
+      const id = options.id || newMessageId();
+      // Only thread under a reply target that already exists in this session; ignore an unknown or
+      // forged reply_to rather than render a misleading thread.
+      const knownMessageIds = new Set((session.chat || []).map((entry) => entry.id).filter(Boolean));
+      const replyTo = options.reply_to && knownMessageIds.has(String(options.reply_to)) ? String(options.reply_to) : "";
+      const message = {
+        role: "agent",
+        text: String(text || ""),
+        at: new Date().toISOString(),
+        id,
+        ...(replyTo ? { reply_to: replyTo } : {}),
+      };
+      session.chat = [...(session.chat || []), message];
+      session.updated_at = new Date().toISOString();
+      await this.writeState(state);
+      return { session, message };
+    });
   }
 
   async readState() {
@@ -215,9 +321,15 @@ function normalizePrompt(prompt) {
     tag: String(prompt.tag || ""),
     text: String(prompt.text || ""),
   };
+  if (prompt.id) normalized.id = String(prompt.id);
+  if (prompt.reply_to) normalized.reply_to = String(prompt.reply_to);
   const target = normalizeTarget(prompt.target);
   if (target) normalized.target = target;
   return normalized;
+}
+
+export function newMessageId() {
+  return crypto.randomUUID();
 }
 
 function layoutWarningKey(warning) {

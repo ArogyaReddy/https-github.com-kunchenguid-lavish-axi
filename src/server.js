@@ -98,8 +98,14 @@ export function isValidWhiteboardChannelToken(token, secret, now = Date.now()) {
   return actualBuffer.length === expectedBuffer.length && crypto.timingSafeEqual(actualBuffer, expectedBuffer);
 }
 
+// Cap on simultaneously-open /api/stream connections. Each open stream holds a socket and adds a
+// "feedback"/"ended" listener to the shared emitter, so an unbounded number would exhaust sockets
+// and trip Node's MaxListenersExceededWarning. The agent normally keeps a single stream open, so
+// this is generous headroom while still bounding runaway growth.
+const DEFAULT_MAX_STREAM_CLIENTS = 16;
+
 // A detached server should not live forever. When no browser chrome (SSE) and no agent poll
-// are connected for this long, the server shuts itself down so it stops dangling. The next
+// or stream are connected for this long, the server shuts itself down so it stops dangling. The next
 // `lavish-axi <file>` invocation re-spawns a fresh server and adopts resumable sessions from
 // state.json. Browser-ended sessions still require the explicit --reopen opt-in. Set
 // LAVISH_AXI_IDLE_TIMEOUT_MS to 0/off to disable, or to a custom millisecond budget.
@@ -122,15 +128,22 @@ export async function serve({
   idleTimeoutMs = resolveIdleTimeoutMs(),
   host = bindHost(),
   linkHost: linkHostName = linkHost(),
+  maxStreamClients = DEFAULT_MAX_STREAM_CLIENTS,
   whiteboardAssetsDir = defaultWhiteboardAssetsDir(),
 }) {
   const app = express();
   const store = new SessionStore(stateFile);
   const events = new EventEmitter();
+  // Each open /api/stream and /api/poll registers a "feedback"/"ended" listener, and each browser
+  // SSE chrome registers three more. Lift Node's default 10-listener ceiling above the stream cap
+  // (plus headroom for polls and browser chromes) so legitimate fan-out doesn't emit a spurious
+  // MaxListenersExceededWarning, while a real listener leak past this bound still surfaces.
+  events.setMaxListeners(maxStreamClients + 24);
   const watchers = new Map();
   const activePolls = new Map();
   const deliveredFeedback = new Set();
   const sseClients = new Set();
+  const streamClients = new Set();
   const whiteboardChannelSecret = crypto.randomBytes(32);
   const verbose = debug || process.env.LAVISH_AXI_DEBUG === "1";
   const writeLog = typeof log === "function" ? log : (line) => process.stderr.write(`${line}\n`);
@@ -192,15 +205,40 @@ export async function serve({
   });
 
   app.get("/api/poll", async (req, res, next) => {
+    let cleanup = null;
+    let closed = false;
+    let key;
+    // Track disconnect BEFORE the first await: a close during the initial takeFeedback would
+    // otherwise be missed (cleanup registered too late) and leak presence/idle state on the
+    // waiting path. cleanup is null until the long-poll is set up; the post-await guard handles
+    // a close that lands before then.
+    req.on("close", () => {
+      closed = true;
+      if (cleanup) cleanup();
+    });
+    // Restore a taken batch to the queue and wake any other open consumer, since this client is gone.
+    const requeueAndWake = async (batch) => {
+      await store.requeueFeedback(key, batch);
+      events.emit("feedback", key);
+    };
     try {
       const file = await canonicalFile(String(req.query.file || ""));
-      const key = sessionKey(file);
+      key = sessionKey(file);
       const timeoutMs =
         req.query.timeoutMs === undefined ? null : Math.max(0, Math.min(Number(req.query.timeoutMs || 0), 2147483647));
       const immediate = await store.takeFeedback(key);
+      if (closed || req.destroyed) {
+        if (immediate.status === "feedback") await requeueAndWake(immediate);
+        return;
+      }
       if (immediate.status !== "waiting") {
         if (immediate.status === "feedback") markFeedbackDelivered(key, activePolls, deliveredFeedback, events);
-        res.json(immediate);
+        try {
+          res.json(immediate);
+        } catch (error) {
+          if (immediate.status === "feedback") await requeueAndWake(immediate);
+          throw error;
+        }
         return;
       }
       const streamHeartbeat = timeoutMs === null;
@@ -218,7 +256,7 @@ export async function serve({
       const timer = timeoutMs === null ? null : setTimeout(() => respond().catch(handleRespondError), timeoutMs);
       let cleaned = false;
       let responding = false;
-      const cleanup = () => {
+      cleanup = () => {
         if (cleaned) return;
         cleaned = true;
         if (timer) clearTimeout(timer);
@@ -233,11 +271,24 @@ export async function serve({
         responding = true;
         try {
           const result = await store.takeFeedback(key);
+          // Client vanished as we took the batch — requeue it so the next poll/stream still gets it
+          // (same deliver-then-restore guarantee the stream path has).
+          if (result.status === "feedback" && (closed || req.destroyed)) {
+            await requeueAndWake(result);
+            return;
+          }
           if (result.status === "feedback") markFeedbackDelivered(key, activePolls, deliveredFeedback, events);
-          if (streamHeartbeat) {
-            res.end(JSON.stringify(result));
-          } else {
-            res.json(result);
+          try {
+            if (streamHeartbeat) {
+              res.end(JSON.stringify(result));
+            } else {
+              res.json(result);
+            }
+          } catch (error) {
+            // Synchronous write failure after taking the batch — requeue it (symmetry with the
+            // immediate path) so the next poll/stream still gets it, then surface the error.
+            if (result.status === "feedback") await requeueAndWake(result);
+            throw error;
           }
         } finally {
           cleanup();
@@ -259,8 +310,194 @@ export async function serve({
       };
       events.on("feedback", onFeedback);
       events.on("ended", onFeedback);
-      req.on("close", cleanup);
+      // A close that landed after the post-await guard but before cleanup was assigned would have
+      // found cleanup still null; run it now so nothing leaks.
+      if (closed) cleanup();
     } catch (error) {
+      if (cleanup) cleanup();
+      next(error);
+    }
+  });
+
+  // Agent-facing push stream (change #1). Unlike /api/poll, which drains one batch and ends the
+  // response, this holds the connection open forever and emits each queued message as its own SSE
+  // `data:` frame as soon as it arrives. The agent consumes this with `lavish-axi stream <file>`
+  // and fans out a subagent per frame. An open stream counts as a live poll for presence, so the
+  // browser sees "listening" and the Send button stays active (folds in change #2 naturally).
+  app.get("/api/stream", async (req, res, next) => {
+    // Held outside the try so a synchronous throw after we register the stream still runs cleanup
+    // (otherwise the slot/listeners/presence would leak for the process lifetime).
+    let cleanup = null;
+    let closed = false;
+    // Track disconnect BEFORE the first await: a close during canonicalFile/findByKey would
+    // otherwise be missed (cleanup registered too late) and leak the stream slot plus presence/idle
+    // state. cleanup is null until the stream is set up; the post-await guard handles a close that
+    // lands before then.
+    req.on("close", () => {
+      closed = true;
+      if (cleanup) cleanup();
+    });
+    try {
+      const file = await canonicalFile(String(req.query.file || ""));
+      const key = sessionKey(file);
+      const once = isTruthyFlag(req.query.once);
+      const session = await store.findByKey(key);
+      if (!session) {
+        res.status(404).json({ status: "missing" });
+        return;
+      }
+      // The client may have disconnected during the awaits above; nothing is registered yet, so bail
+      // before claiming the slot or marking presence.
+      if (closed || req.destroyed) {
+        return;
+      }
+      // Bound concurrent streams so a flood of connections can't exhaust sockets/listeners. The
+      // agent keeps one stream open per session; anything past the cap is a misuse or a leak.
+      if (streamClients.size >= maxStreamClients) {
+        res.set("Retry-After", "5");
+        res.status(503).json({ status: "busy", error: `too many concurrent streams (max ${maxStreamClients})` });
+        return;
+      }
+      streamClients.add(res);
+      let heartbeat = null;
+      let cleanedUp = false;
+      // Set once this stream is finished delivering (a --once single message, or a detected
+      // disconnect): blocks any further drain so a requeue's re-emitted "feedback" can't loop here.
+      let stopped = false;
+      let draining = false;
+      let drainAgain = false;
+      // Each emitted frame is `event: <name>\ndata: <json>\n\n`.
+      const writeFrame = (event, data) => {
+        if (!res.writableEnded) res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+      };
+      const drain = async () => {
+        // Serialize drains so two near-simultaneous "feedback" events can't double-take the queue;
+        // re-run once if another event lands mid-drain. A --once stream stops after one user message.
+        if (draining || stopped) {
+          if (!stopped) drainAgain = true;
+          return;
+        }
+        draining = true;
+        try {
+          let batch = await store.takeFeedback(key);
+          while (batch.status === "feedback") {
+            // Deliver-then-restore (C1): takeFeedback already cleared this batch atomically. If a
+            // *detected* disconnect happened, put it back so the next stream/poll still gets it —
+            // never write to a dead socket and drop. Atomic take (not peek) keeps this correct under
+            // multiple consumers: only one stream can take a given batch, so no double-delivery.
+            if (closed || req.destroyed) {
+              // Detected disconnect: restore the batch and wake any other open consumer. `stopped`
+              // keeps this dead stream's own re-drain from looping on the re-emitted event. The drain
+              // is fire-and-forget (drain().catch(noop)), and takeFeedback already cleared this batch,
+              // so a requeue failure here would silently lose it — surface it instead of swallowing.
+              stopped = true;
+              try {
+                await store.requeueFeedback(key, batch);
+                events.emit("feedback", key);
+              } catch (error) {
+                writeLog(
+                  `[lavish] stream requeue failed key=${key}: ${error instanceof Error ? error.message : error}`,
+                );
+              }
+              return;
+            }
+            markFeedbackDelivered(key, activePolls, deliveredFeedback, events);
+            const feedback = /** @type {{ prompts?: any[], layout_warnings?: any[], dom_snapshot?: string }} */ (batch);
+            const prompts = Array.isArray(feedback.prompts) ? feedback.prompts : [];
+            const layoutWarnings = Array.isArray(feedback.layout_warnings) ? feedback.layout_warnings : [];
+            const dom = feedback.dom_snapshot || "";
+            // One SSE frame per user message keeps the "one subagent per message" contract; layout
+            // warnings (and any non-message prompts) ride along on the batch's first frame.
+            const messages = prompts.filter((p) => p && p.tag === "message" && p.prompt);
+            const extras = prompts.filter((p) => !(p && p.tag === "message" && p.prompt));
+            if (once && messages.length > 0) {
+              // --once delivers exactly one user message and requeues the rest of the batch, so a
+              // single-shot harness never loses the tail of a multi-message batch.
+              const [first, ...rest] = messages;
+              writeFrame("message", {
+                prompts: [first, ...extras],
+                ...(layoutWarnings.length > 0 ? { layout_warnings: layoutWarnings } : {}),
+                dom_snapshot: dom,
+                id: first.id || "",
+                ...(first.reply_to ? { reply_to: first.reply_to } : {}),
+              });
+              // Requeue the tail WITH the batch's dom_snapshot so the next consumer keeps the DOM
+              // context that produced those messages.
+              if (rest.length > 0) {
+                try {
+                  await store.requeueFeedback(key, { prompts: rest, dom_snapshot: dom });
+                  events.emit("feedback", key);
+                } catch (error) {
+                  writeLog(
+                    `[lavish] stream once-tail requeue failed key=${key}: ${error instanceof Error ? error.message : error}`,
+                  );
+                }
+              }
+              stopped = true;
+              if (!res.writableEnded) res.end();
+              return;
+            }
+            if (messages.length === 0 && (extras.length > 0 || layoutWarnings.length > 0)) {
+              writeFrame("message", {
+                prompts: extras,
+                ...(layoutWarnings.length > 0 ? { layout_warnings: layoutWarnings } : {}),
+                dom_snapshot: dom,
+              });
+            } else {
+              messages.forEach((message, index) => {
+                writeFrame("message", {
+                  prompts: [message, ...(index === 0 ? extras : [])],
+                  ...(index === 0 && layoutWarnings.length > 0 ? { layout_warnings: layoutWarnings } : {}),
+                  dom_snapshot: index === 0 ? dom : "",
+                  id: message.id || "",
+                  ...(message.reply_to ? { reply_to: message.reply_to } : {}),
+                });
+              });
+            }
+            batch = await store.takeFeedback(key);
+          }
+          if (batch.status === "ended") writeFrame("ended", { file });
+        } finally {
+          draining = false;
+          if (drainAgain && !stopped) {
+            drainAgain = false;
+            drain().catch(() => {});
+          }
+        }
+      };
+      const onFeedback = (changedKey) => {
+        if (changedKey === key) drain().catch(() => {});
+      };
+      cleanup = () => {
+        if (cleanedUp) return;
+        cleanedUp = true;
+        closed = true;
+        streamClients.delete(res);
+        if (heartbeat) clearInterval(heartbeat);
+        events.off("feedback", onFeedback);
+        events.off("ended", onFeedback);
+        setPollActive(key, activePolls, deliveredFeedback, events, false);
+        refreshIdleTimer();
+      };
+      res.writeHead(200, {
+        "content-type": "text/event-stream",
+        "cache-control": "no-cache",
+        connection: "keep-alive",
+      });
+      setPollActive(key, activePolls, deliveredFeedback, events, true);
+      refreshIdleTimer();
+      writeFrame("ready", { file });
+      events.on("feedback", onFeedback);
+      events.on("ended", onFeedback);
+      // Drain anything already queued before the stream opened.
+      drain().catch(() => {});
+
+      heartbeat = setInterval(() => {
+        if (!res.writableEnded) res.write(": keep-alive\n\n");
+      }, pollHeartbeatMs);
+      heartbeat.unref?.();
+    } catch (error) {
+      if (cleanup) cleanup();
       next(error);
     }
   });
@@ -275,6 +512,7 @@ export async function serve({
       }
       if (shouldEndSession) clearFeedbackDelivery(req.params.key, activePolls, deliveredFeedback, events);
       events.emit(shouldEndSession ? "ended" : "feedback", req.params.key);
+      events.emit("chat-changed", req.params.key);
       res.json({ status: "queued", pending_prompts: session.pending_prompts });
       if (shouldEndSession) await shutdownIfNoLiveSessions();
     } catch (error) {
@@ -313,13 +551,14 @@ export async function serve({
   app.post("/api/:key/agent-reply", async (req, res, next) => {
     try {
       const text = String(req.body?.text || "");
-      const session = await store.addAgentReply(req.params.key, text);
-      if (!session) {
+      const replyTo = req.body?.reply_to ? String(req.body.reply_to) : "";
+      const result = await store.addAgentReply(req.params.key, text, replyTo ? { reply_to: replyTo } : {});
+      if (!result) {
         res.status(404).json({ error: "session not found" });
         return;
       }
-      events.emit("agent-reply", req.params.key, text);
-      res.json({ status: "sent" });
+      events.emit("agent-reply", req.params.key, result.message);
+      res.json({ status: "sent", id: result.message.id });
     } catch (error) {
       next(error);
     }
@@ -482,21 +721,47 @@ export async function serve({
       });
       sseClients.add(res);
       refreshIdleTimer();
+      let cleanup = null;
+      // Capture a disconnect that lands during the findByKey await below, before the per-listener
+      // cleanup is wired up; otherwise the sseClients slot (and its listeners) leak and keep
+      // sseClients.size > 0, blocking idle shutdown. Until cleanup exists, free the slot we already
+      // claimed; once it exists, run it.
+      let closed = false;
+      req.on("close", () => {
+        closed = true;
+        if (cleanup) cleanup();
+        else {
+          sseClients.delete(res);
+          refreshIdleTimer();
+        }
+      });
       const session = await store.findByKey(req.params.key);
+      if (closed) return;
       const sendReload = (key) => {
         if (key === req.params.key) {
           res.write("event: reload\ndata: {}\n\n");
         }
       };
-      const sendAgentReply = (key, text) => {
+      const sendAgentReply = (key, message) => {
         if (key === req.params.key) {
-          res.write(`event: agent-reply\ndata: ${JSON.stringify({ text })}\n\n`);
+          // `message` is the persisted chat entry ({ role, text, at, id, reply_to? }); forward the
+          // whole object so the browser can tag the bubble with its id for reply-threading.
+          const payload = typeof message === "string" ? { text: message } : message;
+          res.write(`event: agent-reply\ndata: ${JSON.stringify(payload)}\n\n`);
         }
       };
       const sendPresence = (key, state) => {
         if (key === req.params.key) {
           res.write(`event: agent-presence\ndata: ${JSON.stringify({ state })}\n\n`);
         }
+      };
+      // Re-broadcast the transcript when it changes (e.g. a user message was queued) so the browser
+      // can tag its just-sent bubbles with the server-assigned ids, making them reply-able.
+      const sendChatSync = async (key) => {
+        if (key !== req.params.key || res.writableEnded) return;
+        const fresh = await store.findByKey(key);
+        if (res.writableEnded) return;
+        res.write(`event: chat-sync\ndata: ${JSON.stringify({ chat: fresh?.chat || [] })}\n\n`);
       };
       res.write(`event: chat-sync\ndata: ${JSON.stringify({ chat: session?.chat || [] })}\n\n`);
       res.write(
@@ -505,13 +770,15 @@ export async function serve({
       events.on("reload", sendReload);
       events.on("agent-reply", sendAgentReply);
       events.on("agent-presence", sendPresence);
-      req.on("close", () => {
+      events.on("chat-changed", sendChatSync);
+      cleanup = () => {
         sseClients.delete(res);
         events.off("reload", sendReload);
         events.off("agent-reply", sendAgentReply);
         events.off("agent-presence", sendPresence);
+        events.off("chat-changed", sendChatSync);
         refreshIdleTimer();
-      });
+      };
     } catch (error) {
       next(error);
     }
@@ -1137,9 +1404,8 @@ ${faviconTag}
 </head>
 <body class="${bodyClass}">
 <div class="bar"><div class="brand"><span class="brand-mark">Lavish</span><span class="brand-support">Editor</span></div><div class="spacer" aria-hidden="true"></div><button class="annotate-switch" id="annotation" type="button" aria-pressed="true" title="${escapeHtml(modeToggleHint)}"><span class="switch-track" aria-hidden="true"><span class="switch-knob"></span></span><span>Annotate</span></button><div class="more-wrap" id="moreWrap"><button class="more-button" id="moreButton" type="button" title="More" aria-haspopup="menu" aria-expanded="false">${chromeIcons.more}</button><div class="menu more-menu" id="moreMenu" hidden><div class="menu-head"><div class="menu-label">Editing</div><button class="menu-file" id="copyPath" type="button" title="Copy path · ${escapeHtml(session.file)}">${chromeIcons.file}<span class="menu-file-text"><span class="path-head">${escapeHtml(pathHead)}</span><span class="path-tail">${escapeHtml(pathTail)}</span></span><span class="copy-hint" id="copyHint"><span class="icon-copy">${chromeIcons.copy}</span><span class="icon-check">${chromeIcons.check}</span><span id="copyHintText">Copy</span></span></button></div><div class="menu-rule"></div><button class="menu-item" id="reloadArtifact" type="button">${chromeIcons.refresh}<span>Reload artifact</span></button><button class="menu-item" id="copySnapshot" type="button">${chromeIcons.camera}<span>Copy DOM snapshot</span></button><button class="menu-item" id="exportArtifact" type="button">${chromeIcons.download}<span>Export standalone HTML</span></button><button class="menu-item" id="shareArtifact" type="button">${chromeIcons.globe}<span>Publish link</span></button><div class="menu-rule"></div><button class="menu-item danger" id="end" type="button">${chromeIcons.exit}<span>End session</span></button></div></div></div>
-<div class="layout"><div class="frame"><iframe id="artifact" sandbox="allow-scripts allow-forms allow-popups allow-downloads" data-artifact-src="/artifact/${session.key}/index.html"></iframe><div class="layout-issue-banner" id="layoutIssueBanner" hidden>This surface may have layout issues. Your agent has been notified.</div></div><aside class="panel"><h2>Conversation</h2><div class="panel-scroll" id="panelScroll"><div class="chat" id="chatLog"></div><div class="annotation-pills" id="annotationPills"></div></div><div class="composer"><div class="presence-banner" id="presenceBanner" hidden>Your agent is not listening. If this persists, ask your agent to poll for updates from Lavish.</div><textarea id="chatInput" placeholder="Write a message for the agent..."></textarea><div class="send-hint" id="sendHint" hidden>Write a message or annotate an element first.</div><div class="actions" id="sendActions"><button class="button button-danger" id="sendAndEnd" type="button">${chromeIcons.exit}<span>Send &amp; End</span></button><button class="button" id="send">Send to Agent</button></div></div></aside></div>
+<div class="layout"><div class="frame"><iframe id="artifact" sandbox="allow-scripts allow-forms allow-popups allow-downloads" data-artifact-src="/artifact/${session.key}/index.html"></iframe><div class="layout-issue-banner" id="layoutIssueBanner" hidden>This surface may have layout issues. Your agent has been notified.</div><div class="ended-overlay layout-gate-overlay" id="layoutGateOverlay"${layoutGateHidden}><div class="ended-card"><div class="ended-title" id="layoutGateTitle">Checking layout.<br>One moment.</div><p class="ended-copy" id="layoutGateCopy">Lavish is waiting for fonts and final geometry before revealing this artifact.</p><button class="button ended-action" id="layoutGateAction" type="button">Show anyway</button></div></div></div><aside class="panel"><div class="chat-pane" id="chatPane"><h2>Conversation</h2><div class="panel-scroll" id="panelScroll"><div class="chat" id="chatLog"></div><div class="annotation-pills" id="annotationPills"></div></div><div class="composer"><div class="presence-banner" id="presenceBanner" hidden>Your agent is not listening. If this persists, ask your agent to poll for updates from Lavish.</div><textarea id="chatInput" placeholder="Write a message for the agent..."></textarea><div class="send-hint" id="sendHint" hidden>Write a message or annotate an element first.</div><div class="actions" id="sendActions"><button class="button button-danger" id="sendAndEnd" type="button">${chromeIcons.exit}<span>Send &amp; End</span></button><button class="button" id="send">Send to Agent</button></div></div></div><div class="thread-pane" id="threadPane"><div class="thread-head"><button class="thread-back" id="threadBack" type="button">&lsaquo; Back<span class="back-badge" id="backBadge" hidden></span></button><span class="thread-title" id="threadTitle">Thread</span></div><div class="chat thread-chat" id="threadChat"></div><div class="composer"><div class="reply-indicator" id="threadReplyIndicator" hidden><span class="reply-indicator-label">Replying to:</span><span class="reply-indicator-text" id="threadReplyIndicatorText"></span><button class="reply-indicator-clear" id="threadReplyIndicatorClear" type="button" title="Reply to the whole thread">&times;</button></div><textarea id="threadInput" placeholder="Reply in thread..."></textarea><div class="actions"><button class="button" id="threadSend">Reply</button></div></div></div></aside></div>
 <div class="share-overlay" id="shareDialog" role="dialog" aria-modal="true" aria-labelledby="shareTitleText" hidden><form class="share-card" id="shareForm"><div class="share-head"><div><div class="share-kicker">Publish to <a class="share-link" href="https://ht-ml.app" target="_blank" rel="noopener noreferrer">ht-ml.app</a></div><h2 id="shareTitleText">Publish artifact</h2></div><button class="share-close" id="shareClose" type="button" aria-label="Close publish dialog"><svg width="14" height="14" viewBox="0 0 10 10" fill="none" aria-hidden="true" focusable="false"><path d="M1 1L9 9M9 1L1 9" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg></button></div><p class="share-note">ht-ml.app is a separate, third-party hosting service, not part of Lavish. Publishing sends this artifact to its servers.</p><p class="share-copy">This uploads this artifact to ht-ml.app with local assets inlined. Without a password, the page is PUBLIC and anyone with the link can open it. With a password, the page is PRIVATE and viewers must supply the password to view.</p><p class="share-note">Do not publish secrets. The Lavish annotation SDK is not included.</p><div class="share-grid"><label>Password (optional)<input id="sharePassword" name="password" type="password" autocomplete="new-password" placeholder="Leave blank for a public page"></label></div><div class="share-status" id="shareStatus" role="status"></div><div class="share-result" id="shareResult" hidden><label>Share URL<div class="share-copy-row"><input id="shareUrl" readonly><button class="share-copy-btn" id="copyShareUrl" type="button">Copy URL</button></div></label><label>Update key (secret)<div class="share-copy-row"><input id="shareUpdateKey" readonly><button class="share-copy-btn" id="copyUpdateKey" type="button">Copy key</button></div></label><p class="share-note">Keep the update key private. ht-ml.app returns it once and it is the only way to update or delete this page later.</p></div><div class="share-actions"><button class="share-cancel" id="shareCancel" type="button">Cancel</button><button class="button" id="sharePublish" type="submit">Publish</button></div></form></div>
-<div class="ended-overlay layout-gate-overlay" id="layoutGateOverlay"${layoutGateHidden}><div class="ended-card"><div class="ended-title" id="layoutGateTitle">Checking layout.<br>One moment.</div><p class="ended-copy" id="layoutGateCopy">Lavish is waiting for fonts and final geometry before revealing this artifact.</p><button class="button ended-action" id="layoutGateAction" type="button">Show anyway</button></div></div>
 <div class="ended-overlay" id="endedOverlay" hidden><div class="ended-card"><div class="ended-title">Session ended.<br>Return to your agent to continue.</div><p class="ended-copy">${escapeHtml(session.file)}</p></div></div>
 <div class="whiteboard-overlay" id="whiteboardOverlay" hidden><div class="whiteboard-shell"><div class="whiteboard-error" id="whiteboardError" hidden></div><button class="whiteboard-close" id="whiteboardClose" type="button" aria-label="Close whiteboard"><svg width="14" height="14" viewBox="0 0 10 10" fill="none" aria-hidden="true" focusable="false"><path d="M1 1L9 9M9 1L1 9" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg></button><iframe id="whiteboardFrame" title="Excalidraw whiteboard" sandbox="allow-scripts allow-popups"></iframe></div></div>
 <script id="lavish-session" type="application/json">${sessionJson}</script>

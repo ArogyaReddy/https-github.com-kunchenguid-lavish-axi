@@ -21,7 +21,19 @@ import { resolveDesignAssetPath, serve } from "./server.js";
 import { canonicalFile, sessionKey, SessionStore } from "./session-store.js";
 import { initDefaultTelemetry } from "./telemetry.js";
 
-const COMMANDS = new Set(["open", "poll", "end", "stop", "server", "playbook", "design", "setup", "export", "share"]);
+const COMMANDS = new Set([
+  "open",
+  "poll",
+  "stream",
+  "end",
+  "stop",
+  "server",
+  "playbook",
+  "design",
+  "setup",
+  "export",
+  "share",
+]);
 // SDK-reserved built-ins (e.g. `update`) must reach runAxiCli untouched; otherwise
 // the bare-arg normalization below would rewrite them into the hidden `open` command.
 const RESERVED = new Set(RESERVED_COMMANDS);
@@ -83,6 +95,7 @@ export async function run(argv) {
       commands: {
         open: openCommand,
         poll: pollCommand,
+        stream: streamCommand,
         end: endCommand,
         stop: stopCommand,
         playbook: playbookCommand,
@@ -159,6 +172,7 @@ export function createHomeOutput({ bin, sessions, includeSessions = true, agent 
       "Unless the user specifies another location, create HTML artifacts in the current working directory under `.lavish/`",
       "Lavish serves the html file through a local express.js server. If your html needs to reference other filesystem assets such as images, CSS, fonts, and local scripts, copy them into the same directory as the HTML file, then reference them with relative paths from that directory. Never prepend `/` to those asset paths - root paths won't work",
       `Run \`lavish-axi poll <html-file>\` to wait for user feedback or browser-reported layout_warnings. It long-polls and stays silent until the user sends feedback, ends the session, or the real browser reports fresh layout_warnings, so leave it running - never kill it. Fix and re-check fresh error-severity layout_warnings before involving the human; if the poll says every current warning is persistent or low-severity, proceed with a note instead of looping. ${pollExecutionGuidance({ agent })} When it reports the session ended, stop polling and do not reopen it uninvited - deliver remaining updates in this conversation instead`,
+      'Or run `lavish-axi stream <html-file>` as a real-time push alternative to poll: it holds a live connection open and prints one NDJSON line per user message as it arrives, so you can handle each message individually (e.g. fan out a subagent per message) instead of draining one batch and exiting. It stays open until the session ends or the connection drops - never kill it, and re-run it if it drops (queued messages are never lost). Pass --once to stop after the first message, and reply with `--agent-reply "<message>" [--reply-to <id>]`',
       'Rendered Mermaid diagrams in `.mermaid` containers become embedded, editable Excalidraw whiteboards in the browser (click a diagram to unlock editing; a Fullscreen action opens it over the whole viewport) - flowchart, sequence, class, ER, and state diagrams convert to editable shapes; other types embed as an image to draw on. Scenes autosave locally; when a reload detects a changed Mermaid source, the reviewer explicitly chooses to re-convert and discard saved edits or keep editing the saved scene. Standalone and exported copies still render plain Mermaid. Queue feedback adds a prompt to the Conversation panel; when the user sends it, poll returns a tag "whiteboard" prompt carrying a bounded edit summary plus local scenePath (.excalidraw JSON) and previewPath (PNG) files - read the summary first, open the files only when needed, then apply the edits by updating the Mermaid source in the artifact (never try to write the scene back)',
       "Run `lavish-axi end <html-file>` to end a session as the agent - ending it this way still allows a plain reopen later. When the user ends it from the browser instead, a later `lavish-axi <html-file>` refuses to reopen it without `--reopen`",
       "Run `lavish-axi export <html-file> [--out <path>]` to write a portable copy of the artifact - one HTML file with its LOCAL assets inlined - so it opens with no Lavish server and no sibling files. Remote CDN/font references are left as links, so it needs network to render those. Users can also export from the browser chrome's overflow menu",
@@ -283,6 +297,182 @@ async function pollCommand(args) {
       process.off("SIGTERM", onPollSignal);
     }
   }
+}
+
+// Change #1: real-time push delivery. Instead of one poll = one batch = exit, `stream` holds an SSE
+// connection open and prints one NDJSON line per user message as it arrives. The agent reads stdout
+// line-by-line and fans out a subagent per line. Use --once to stop after the first message (useful
+// for tests / harnesses that cannot keep a long-lived process), and --agent-reply to post a reply
+// (optionally threaded with --reply-to <id>) before streaming.
+async function streamCommand(args) {
+  const file = args[0];
+  if (!file) {
+    throw new AxiError("HTML file path is required", "VALIDATION_ERROR", ["Run `lavish-axi stream <html-file>`"]);
+  }
+  const absolute = await canonicalFile(file);
+  const baseUrl = await ensureServer();
+  const agentReply = flagValue(args, "--agent-reply");
+  if (agentReply) {
+    const replyTo = flagValue(args, "--reply-to");
+    await postJson(`${baseUrl}/api/${sessionKey(absolute)}/agent-reply`, {
+      text: agentReply,
+      ...(replyTo ? { reply_to: replyTo } : {}),
+    });
+  }
+  const once = args.includes("--once");
+  const write = (line) => process.stdout.write(`${line}\n`);
+  // Tell the server it's a single-shot consumer so it delivers exactly one user message and
+  // requeues the rest of any batch, rather than writing the whole batch to a client that stops early.
+  const url = `${baseUrl}/api/stream?file=${encodeURIComponent(absolute)}${once ? "&once=1" : ""}`;
+
+  let response;
+  try {
+    response = await fetch(url, { headers: { accept: "text/event-stream" } });
+  } catch {
+    throw serverConnectionError();
+  }
+  if (response.status === 404) {
+    throw new AxiError("No active Lavish Editor session for this file", "NOT_FOUND", [
+      `Run \`lavish-axi ${absolute}\` first`,
+    ]);
+  }
+  if (!response.ok || !response.body) {
+    throw new AxiError(`Lavish Editor stream failed: ${response.status}`, "SERVER_ERROR");
+  }
+
+  const onSignal = (signal) => {
+    process.stderr.write(`\n${streamInterruptedText(absolute)}\n`);
+    process.exit(signal === "SIGINT" ? 130 : 143);
+  };
+  process.on("SIGINT", onSignal);
+  process.on("SIGTERM", onSignal);
+  process.stderr.write(`${streamBannerText(absolute)}\n`);
+
+  let delivered = 0;
+  let ended = false;
+  // Own the reader explicitly (rather than a for-await generator) so that on --once / "ended" we
+  // can deterministically cancel it and let the socket close, instead of leaving a pending read()
+  // that keeps the process alive.
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let stop = false;
+  const handleFrame = (event, data) => {
+    if (event === "message") {
+      const payload = safeJsonParse(data);
+      if (!payload) return;
+      const { record, isUserMessage } = streamMessageRecord(payload);
+      write(JSON.stringify(record));
+      // Only a real user message counts toward delivery and satisfies --once. Annotation- or
+      // layout-warning-only frames are still emitted (the agent acts on them) but must not
+      // terminate a --once harness before an actual user message arrives.
+      if (isUserMessage) {
+        delivered += 1;
+        if (once) stop = true;
+      }
+    } else if (event === "ended") {
+      ended = true;
+      write(JSON.stringify({ type: "ended", file: absolute }));
+      stop = true;
+    }
+  };
+  try {
+    while (!stop) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      // Drain every complete frame already received before honoring --once's stop, so a multi-
+      // message batch that arrived in one read is fully emitted instead of truncated (I1).
+      buffer = drainSseBuffer(buffer, handleFrame);
+    }
+  } finally {
+    process.off("SIGINT", onSignal);
+    process.off("SIGTERM", onSignal);
+    try {
+      await reader.cancel();
+    } catch {
+      // best effort
+    }
+  }
+  return {
+    session: { file: absolute, status: ended ? "ended" : "streamed" },
+    delivered,
+    next_step: streamNextStep(absolute),
+  };
+}
+
+function safeJsonParse(text) {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+}
+
+// Build the NDJSON record for one `/api/stream` `message` frame and classify it. A frame is a
+// deliverable user message only when it carries a message-tagged prompt; the server also emits
+// `message` frames for annotation- or layout-warning-only batches (no user message). Those still
+// reach the agent but must not count toward `delivered` or satisfy `--once`. `isUserMessage`
+// captures that distinction so the stream loop treats the two kinds correctly.
+export function streamMessageRecord(payload) {
+  const prompts = Array.isArray(payload.prompts) ? payload.prompts : [];
+  const message = prompts.find((p) => p && p.tag === "message" && p.prompt) || null;
+  const replyTo = payload.reply_to || message?.reply_to;
+  const record = {
+    type: message ? "message" : "feedback",
+    id: payload.id || message?.id || "",
+    ...(replyTo ? { reply_to: replyTo } : {}),
+    text: message?.prompt || "",
+    prompts,
+    ...(payload.layout_warnings ? { layout_warnings: payload.layout_warnings } : {}),
+    dom_snapshot: payload.dom_snapshot || "",
+  };
+  return { record, isUserMessage: Boolean(message) };
+}
+
+// Split an SSE byte buffer into complete `event:/data:` frames, hand each to `onFrame`, and return
+// any trailing partial frame for the next read. Drains the whole buffer regardless of caller stop
+// state so a --once consumer can't truncate a multi-frame batch mid-buffer (I1).
+export function drainSseBuffer(buffer, onFrame) {
+  let boundary;
+  while ((boundary = buffer.indexOf("\n\n")) !== -1) {
+    const raw = buffer.slice(0, boundary);
+    buffer = buffer.slice(boundary + 2);
+    let event = "message";
+    const dataLines = [];
+    for (const line of raw.split("\n")) {
+      if (line.startsWith(":")) continue;
+      if (line.startsWith("event:")) event = line.slice(6).trim();
+      else if (line.startsWith("data:")) dataLines.push(line.slice(5).replace(/^ /, ""));
+    }
+    if (dataLines.length > 0) onFrame(event, dataLines.join("\n"));
+  }
+  return buffer;
+}
+
+export function streamBannerText(file) {
+  return (
+    `[lavish-axi] Streaming user messages for ${file} over a live push connection. Each user message ` +
+    `prints as one NDJSON line on stdout - read them line-by-line and handle each (e.g. fan out a ` +
+    `subagent per message). This stays open until the session ends or the connection drops; never ` +
+    `kill it. If it drops, re-run \`lavish-axi stream ${file}\` - queued messages are never lost.`
+  );
+}
+
+export function streamInterruptedText(file) {
+  return (
+    `[lavish-axi] Stream interrupted. The user may still be reviewing - re-run ` +
+    `\`lavish-axi stream ${file}\` to keep receiving messages; queued messages are never lost.`
+  );
+}
+
+export function streamNextStep(file) {
+  return (
+    `The stream closed. If the session is not ended, re-run \`lavish-axi stream ${file}\` to keep ` +
+    `receiving messages - queued messages are never lost. Use ` +
+    `\`lavish-axi stream ${file} --agent-reply "<message>" [--reply-to <id>]\` to reply to the user, ` +
+    `threading under a specific message id when relevant.`
+  );
 }
 
 export function pollWaitBannerText(file) {
@@ -1045,13 +1235,14 @@ export function getCommandHelp(command, { agent = "generic" } = {}) {
 }
 
 function createTopLevelHelp({ agent = "generic" } = {}) {
-  return `lavish-axi - Lavish Editor AXI\n\nUsage:\n  lavish-axi\n  lavish-axi <html-file> [--no-open] [--no-gate] [--reopen]\n  lavish-axi poll <html-file> [--agent-reply "..."]\n  lavish-axi end <html-file>\n  lavish-axi export <html-file> [--out <path>]\n  lavish-axi share <html-file> [--password <pw>] [--token <t>]\n  lavish-axi stop\n  lavish-axi playbook [playbook_id]\n  lavish-axi design\n  lavish-axi setup hooks\n\n${DESIGN_SYSTEM_HINT}\n\nNote: poll long-polls indefinitely by default until the user sends feedback, ends the session, or the browser reports fresh layout_warnings, staying silent while it waits - never kill it. Fix and re-check fresh error-severity layout_warnings before involving the human; persistent or low-severity findings may be surfaced with a note when the cause is not obvious. Do not pass --timeout-ms during normal agent use; it is for tests and debugging only. ${pollExecutionGuidance({ agent })} When the user ends a session from the browser, stop polling and do not reopen it uninvited - pass --reopen to <html-file> only when the user asks for further review or something important needs their visual attention.\n\n`;
+  return `lavish-axi - Lavish Editor AXI\n\nUsage:\n  lavish-axi\n  lavish-axi <html-file> [--no-open] [--no-gate] [--reopen]\n  lavish-axi poll <html-file> [--agent-reply "..."]\n  lavish-axi stream <html-file> [--once] [--agent-reply "..." [--reply-to <id>]]\n  lavish-axi end <html-file>\n  lavish-axi export <html-file> [--out <path>]\n  lavish-axi share <html-file> [--password <pw>] [--token <t>]\n  lavish-axi stop\n  lavish-axi playbook [playbook_id]\n  lavish-axi design\n  lavish-axi setup hooks\n\n${DESIGN_SYSTEM_HINT}\n\nNote: poll long-polls indefinitely by default until the user sends feedback, ends the session, or the browser reports fresh layout_warnings, staying silent while it waits - never kill it. Fix and re-check fresh error-severity layout_warnings before involving the human; persistent or low-severity findings may be surfaced with a note when the cause is not obvious. Do not pass --timeout-ms during normal agent use; it is for tests and debugging only. ${pollExecutionGuidance({ agent })} When the user ends a session from the browser, stop polling and do not reopen it uninvited - pass --reopen to <html-file> only when the user asks for further review or something important needs their visual attention.\n\n`;
 }
 
 function createCommandHelp({ agent = "generic" } = {}) {
   return {
     open: `Usage: lavish-axi <html-file> [--no-open] [--no-gate] [--reopen]\n\nOpen or resume a Lavish Editor review session for an HTML artifact. Use --no-open when you need to ensure the server/session exists without opening another browser window. Use --no-gate to skip the open-time layout curtain for this browser open. If the user explicitly ended the session from the browser, this refuses to reopen it and returns guidance instead - pass --reopen to force it open when the user asks for further review or something important needs their visual attention. Sessions ended by the agent (\`lavish-axi end\`) reopen normally without the flag.\n`,
     poll: `Usage: lavish-axi poll <html-file> [--agent-reply "..."]\n\nThis command long-polls indefinitely for queued user prompts and browser-reported layout_warnings, then returns them to the agent. It stays silent while it waits - that is normal, never kill it. Fix and re-check fresh error-severity layout_warnings before involving the human; persistent or low-severity findings may be surfaced with a note when the cause is not obvious. Do not pass --timeout-ms during normal agent use; it is for tests and debugging only. ${pollExecutionGuidance({ waitForBackground: true, agent })} Use --agent-reply after applying prior feedback to display your response in Lavish Editor before waiting again. When status is ended, stop polling and do not reopen the session uninvited - deliver remaining updates directly in this conversation instead.\n`,
+    stream: `Usage: lavish-axi stream <html-file> [--once] [--agent-reply "..." [--reply-to <id>]]\n\nReal-time push alternative to poll. Holds a live connection open and prints one NDJSON line per user message on stdout as each arrives, so you can handle messages individually (e.g. fan out a subagent per message) instead of draining one batch and exiting. Read stdout line-by-line; the stream stays open until the session ends or the connection drops - never kill it, and re-run if it drops (queued messages are never lost). Pass --once to stop after the first message (for harnesses that cannot keep a long-lived process). Use --agent-reply to post a reply before streaming, and --reply-to <id> to thread it under a specific message.\n`,
     end: `Usage: lavish-axi end <html-file>\n\nEnd a Lavish Editor session as the agent. A session ended this way still reopens normally on the next \`lavish-axi <html-file>\`, unlike a user ending it from the browser, which requires --reopen.\n`,
     export: `Usage: lavish-axi export <html-file> [--out <path>]\n\nWrite a portable copy of an artifact: one HTML file with its LOCAL assets inlined (relative-path stylesheets, scripts, images, and fonts become inline <style>/<script> blocks and data URIs). Remote CDN/font references (https URLs) are left as links for the browser to load, so the file needs network to render those. Lavish makes no outbound requests - it only reads local files, confined to the artifact's directory. Defaults to writing <name>.export.html next to the source; pass --out to choose a path. The Lavish annotation SDK is never included in an export.\n`,
     share: `Usage: lavish-axi share <html-file> [--password <pw>] [--token <t>]\n\nPublish the artifact on ht-ml.app (https://ht-ml.app), a third-party hosting service not part of Lavish, and print a visitable URL. Shares are PUBLIC by default: anyone with the link can open the page, and it may be indexed or scraped. Pass --password to publish a PRIVATE password-protected page; viewers must supply the password to view. Builds the same local-inlined HTML as 'export' (local assets inlined; remote CDN/font URLs left as links and are not blocked by CSP on ht-ml.app, but still load over the viewer's network), then POSTs it to ht-ml.app's /v1 API. Creating a site needs no account or API key. The response includes the url plus a secret update_key (shown once) for updating or deleting the page later. Set LAVISH_AXI_HTML_APP_TOKEN (or pass --token) to attach an optional bearer token; it is never required. The annotation SDK is never included.\n`,
