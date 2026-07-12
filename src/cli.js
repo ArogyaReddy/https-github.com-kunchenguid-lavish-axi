@@ -48,10 +48,7 @@ function pollExecutionGuidance({ waitForBackground = false, agent = "generic" } 
   if (agent === "static") {
     return "If it gets killed or times out anyway, just re-run it - queued feedback is never lost.";
   }
-  const backgroundGuidance = `${POLL_BACKGROUND_TASK_GUIDANCE}${
-    waitForBackground ? " and wait for it to finish" : ""
-  }; if it gets killed or times out anyway, just re-run it - queued feedback is never lost.`;
-  return backgroundGuidance;
+  return `${POLL_BACKGROUND_TASK_GUIDANCE}${waitForBackground ? " and wait for it to finish" : ""}; if it gets killed or times out anyway, just re-run it - queued feedback is never lost.`;
 }
 
 export async function run(argv) {
@@ -158,7 +155,7 @@ export function createHomeOutput({ bin, sessions, includeSessions = true, agent 
       "Run `lavish-axi <html-file>` to open or resume a Lavish Editor session. If the user explicitly ended the session from the browser, this refuses to reopen it and explains why instead of reopening uninvited - pass `--reopen` only when the user asks for further review or something important needs their visual attention",
       "Unless the user specifies another location, create HTML artifacts in the current working directory under `.lavish/`",
       "Lavish serves the html file through a local express.js server. If your html needs to reference other filesystem assets such as images, CSS, fonts, and local scripts, copy them into the same directory as the HTML file, then reference them with relative paths from that directory. Never prepend `/` to those asset paths - root paths won't work",
-      `Run \`lavish-axi poll <html-file>\` to wait for user feedback or browser-reported layout_warnings. It long-polls and stays silent until the user sends feedback, ends the session, or the real browser reports fresh layout_warnings, so leave it running - never kill it. Fix and re-check fresh error-severity layout_warnings before involving the human; if the poll says every current warning is persistent or low-severity, proceed with a note instead of looping. ${pollExecutionGuidance({ agent })} When it reports the session ended, stop polling and do not reopen it uninvited - deliver remaining updates in this conversation instead`,
+      `Run \`lavish-axi poll <html-file>\` to long-poll for user feedback or browser-reported layout_warnings. Feedback is redelivered with the same delivery_id until you process it and pass \`--ack <delivery_id>\` on the next poll; this preserves feedback if a poll result is abandoned. The poll stays silent until the user sends feedback, ends the session, or the real browser reports fresh layout_warnings, so leave it running - never kill it. Fix and re-check fresh error-severity layout_warnings before involving the human; if the poll says every current warning is persistent or low-severity, proceed with a note instead of looping. ${pollExecutionGuidance({ agent })} Acknowledge final feedback before stopping; when the next poll reports the session ended, stop polling and do not reopen it uninvited - deliver remaining updates in this conversation instead`,
       'Rendered Mermaid diagrams in `.mermaid` containers become embedded, editable Excalidraw whiteboards in the browser (click a diagram to unlock editing; a Fullscreen action opens it over the whole viewport) - flowchart, sequence, class, ER, and state diagrams convert to editable shapes; other types embed as an image to draw on. Scenes autosave locally; when a reload detects a changed Mermaid source, the reviewer explicitly chooses to re-convert and discard saved edits or keep editing the saved scene. Standalone and exported copies still render plain Mermaid. Queue feedback adds a prompt to the Conversation panel; when the user sends it, poll returns a tag "whiteboard" prompt carrying a bounded edit summary plus local scenePath (.excalidraw JSON) and previewPath (PNG) files - read the summary first, open the files only when needed, then apply the edits by updating the Mermaid source in the artifact (never try to write the scene back)',
       "Run `lavish-axi end <html-file>` to end a session as the agent - ending it this way still allows a plain reopen later. When the user ends it from the browser instead, a later `lavish-axi <html-file>` refuses to reopen it without `--reopen`",
       "Run `lavish-axi export <html-file> [--out <path>]` to write a portable copy of the artifact - one HTML file with its LOCAL assets inlined - so it opens with no Lavish server and no sibling files. Remote CDN/font references are left as links, so it needs network to render those. Users can also export from the browser chrome's overflow menu",
@@ -193,7 +190,7 @@ export function createPlaybookOutput(args) {
 export function createOpenOutput({ file, url, status, agent = "generic" }) {
   return {
     session: { file, url, status },
-    next_step: `Do not respond to the user just yet. Now you must run \`lavish-axi poll ${file}\`. This command long-polls until the user sends feedback, ends the session, or the real browser reports layout_warnings from the in-iframe layout audit, and it stays silent the whole time - that is normal, never kill it. If layout_warnings arrive, follow the poll response's next_step: fix and re-check fresh error-severity overflow or clipped-text findings before involving the human, but persistent or low-severity warnings may be surfaced with a note when the cause is not obvious. Do not pass --timeout-ms during normal agent use. ${pollExecutionGuidance({ waitForBackground: true, agent })} After applying feedback, run \`lavish-axi poll ${file} --agent-reply "<message for the user>"\` without --timeout-ms to show your response in Lavish Editor and wait for more feedback. If the user ends the session, stop polling and do not reopen it by re-running \`lavish-axi ${file}\` unless the user asks for further review or something genuinely important needs their visual attention - deliver routine updates directly in this conversation instead. When reopening is warranted, run \`lavish-axi ${file} --reopen\`.`,
+    next_step: `Do not respond to the user just yet. Now you must run \`lavish-axi poll ${file}\`. This command long-polls until the user sends feedback, ends the session, or the real browser reports layout_warnings from the in-iframe layout audit, and it stays silent the whole time - that is normal, never kill it. If layout_warnings arrive, follow the poll response's next_step: fix and re-check fresh error-severity overflow or clipped-text findings before involving the human, but persistent or low-severity warnings may be surfaced with a note when the cause is not obvious. Do not pass --timeout-ms during normal agent use. ${pollExecutionGuidance({ waitForBackground: true, agent })} After applying feedback, run \`lavish-axi poll ${file} --ack <delivery_id> --agent-reply "<message for the user>"\` without --timeout-ms to acknowledge that processed delivery, show your response in Lavish Editor, and wait for more feedback. If the user ends the session, acknowledge the final delivery before stopping; do not reopen it by re-running \`lavish-axi ${file}\` unless the user asks for further review or something genuinely important needs their visual attention. When reopening is warranted, run \`lavish-axi ${file} --reopen\`.`,
   };
 }
 
@@ -243,15 +240,33 @@ export function shouldOpenBrowser(args, env) {
 }
 
 async function pollCommand(args) {
-  const file = firstPositionalArg(args, ["--agent-reply", "--timeout-ms"]);
+  const file = firstPositionalArg(args, ["--ack", "--agent-reply", "--timeout-ms"]);
   if (!file) {
     throw new AxiError("HTML file path is required", "VALIDATION_ERROR", ["Run `lavish-axi poll <html-file>`"]);
   }
   const absolute = await canonicalFile(file);
   const baseUrl = await ensureServer();
+  const deliveryId = flagValue(args, "--ack");
+  if (deliveryId && !/^[0-9a-f]{16}$/.test(deliveryId)) {
+    throw new AxiError("--ack must be a 16-character delivery id", "VALIDATION_ERROR", [
+      `Use the delivery_id returned by \`lavish-axi poll ${absolute}\``,
+    ]);
+  }
+  if (deliveryId) {
+    await postJson(
+      `${baseUrl}/api/${sessionKey(absolute)}/ack`,
+      { delivery_id: deliveryId },
+      {
+        connectionFailureSuggestion: `Re-run \`lavish-axi poll ${absolute.replaceAll("\\", "/")} --ack ${deliveryId}\` after the server is healthy; acknowledging the same delivery again is safe`,
+      },
+    );
+  }
   const agentReply = flagValue(args, "--agent-reply");
   if (agentReply) {
-    await postJson(`${baseUrl}/api/${sessionKey(absolute)}/agent-reply`, { text: agentReply });
+    await postJson(`${baseUrl}/api/${sessionKey(absolute)}/agent-reply`, {
+      text: agentReply,
+      ...(deliveryId ? { delivery_id: deliveryId } : {}),
+    });
   }
   const timeoutMs = flagValue(args, "--timeout-ms");
   const timeoutQuery = timeoutMs ? `&timeoutMs=${encodeURIComponent(timeoutMs)}` : "";
@@ -325,6 +340,7 @@ export function startPollWaitReporter({
  * @returns {{
  *   session: { file: string, status: string, session_ended?: boolean, ended_by?: string },
  *   next_step?: string,
+ *   delivery_id?: string,
  *   dom_snapshot?: string,
  *   prompts?: any[],
  *   layout_warnings?: any[],
@@ -348,8 +364,17 @@ export function createPollOutput({ file, response, agent = "generic" }) {
       },
       dom_snapshot: response.dom_snapshot || "",
       prompts: response.prompts || [],
+      ...(response.delivery_id ? { delivery_id: response.delivery_id } : {}),
       ...(layoutWarnings.length > 0 ? { layout_warnings: layoutWarnings } : {}),
-      next_step: createFeedbackNextStep(file, layoutWarnings, sessionEnded, endedBy, response.prompts || [], agent),
+      next_step: createFeedbackNextStep(
+        file,
+        layoutWarnings,
+        sessionEnded,
+        endedBy,
+        response.prompts || [],
+        response.delivery_id,
+        agent,
+      ),
     };
   }
   if (response.status === "ended") {
@@ -364,7 +389,15 @@ export function createPollOutput({ file, response, agent = "generic" }) {
   };
 }
 
-function createFeedbackNextStep(file, layoutWarnings, sessionEnded, endedBy, prompts = [], agent = "generic") {
+function createFeedbackNextStep(
+  file,
+  layoutWarnings,
+  sessionEnded,
+  endedBy,
+  prompts = [],
+  deliveryId = "",
+  agent = "generic",
+) {
   const count = layoutWarnings.length;
   const whiteboardNote = prompts.some((prompt) => prompt && prompt.tag === "whiteboard")
     ? `This feedback includes whiteboard edits (tag "whiteboard"): read the edit summary in the prompt text first, and only when it is not enough, open the target's scenePath (.excalidraw scene JSON) or previewPath (PNG) local files for detail. The artifact's Mermaid source stays authoritative - apply the edits by updating the Mermaid text in ${file} (Lavish live-reloads it); never try to write the .excalidraw scene back. `
@@ -373,13 +406,20 @@ function createFeedbackNextStep(file, layoutWarnings, sessionEnded, endedBy, pro
     const layoutNote =
       count > 0 ? `${count} layout warning${count === 1 ? "" : "s"} arrived alongside this final feedback. ` : "";
     if (endedBy === "user") {
+      if (deliveryId) {
+        return `${layoutNote}${whiteboardNote}This was the last feedback before the user ended the session. After applying it, run \`lavish-axi poll ${file} --ack ${deliveryId} --agent-reply "<message for the user>"\`; it will acknowledge this final delivery and report the ended session, then stop polling and do not reopen it. Only run \`lavish-axi ${file} --reopen\` if the user explicitly asks for further review or something genuinely important needs their visual attention.`;
+      }
       return `${layoutNote}${whiteboardNote}This was the last feedback before the user ended the session. Stop polling ${file} and do not reopen it - deliver any remaining updates directly in this conversation instead. Only run \`lavish-axi ${file} --reopen\` if the user explicitly asks for further review or something genuinely important needs their visual attention.`;
+    }
+    if (deliveryId) {
+      return `${layoutNote}${whiteboardNote}This was the last feedback before the Lavish Editor session ended. After applying it, run \`lavish-axi poll ${file} --ack ${deliveryId} --agent-reply "<message for the user>"\`; it will acknowledge this final delivery and report the ended session, then stop polling. Run \`lavish-axi ${file}\` to open a fresh session only if the user needs further visual review.`;
     }
     return `${layoutNote}${whiteboardNote}This was the last feedback before the Lavish Editor session ended. Stop polling ${file}. Deliver any remaining updates directly in this conversation, or run \`lavish-axi ${file}\` to open a fresh session if the user needs further visual review.`;
   }
   const layoutPrefix =
     count > 0 ? layoutWarningsPrefix(file, layoutWarnings) : `Apply the requested changes to ${file}. `;
-  return `${layoutPrefix}${whiteboardNote}Do not respond to the user just yet. Now you must run \`lavish-axi poll ${file} --agent-reply "<message for the user>"\` without --timeout-ms unless the user ended the session. The poll waits silently until the user sends more feedback, ends the session, or reports fresh layout_warnings - never kill it. ${pollExecutionGuidance({ agent })}`;
+  const acknowledgeFlag = deliveryId ? ` --ack ${deliveryId}` : "";
+  return `${layoutPrefix}${whiteboardNote}Do not respond to the user just yet. Now you must run \`lavish-axi poll ${file}${acknowledgeFlag} --agent-reply "<message for the user>"\` without --timeout-ms unless the user ended the session. The poll waits silently until the user sends more feedback, ends the session, or reports fresh layout_warnings - never kill it. ${pollExecutionGuidance({ agent })}`;
 }
 
 // A finding stays worth a fix-and-recheck loop only while it's both new (not already reported to
@@ -962,7 +1002,12 @@ export async function fetchJson(url, { retries = 0, retryDelayMs = 250 } = {}) {
   }
 }
 
-async function postJson(url, body) {
+/**
+ * @param {string} url
+ * @param {unknown} body
+ * @param {{ connectionFailureSuggestion?: string }} [options]
+ */
+async function postJson(url, body, { connectionFailureSuggestion } = {}) {
   let response;
   try {
     response = await fetch(url, {
@@ -971,18 +1016,36 @@ async function postJson(url, body) {
       body: JSON.stringify(body),
     });
   } catch {
-    throw serverConnectionError();
+    throw serverConnectionError(connectionFailureSuggestion);
   }
   if (!response.ok) {
+    let errBody;
+    try {
+      errBody = await response.json();
+    } catch {
+      // ignore parse failure
+    }
+    if (errBody?.code === "SESSION_NOT_FOUND") {
+      throw new AxiError("No active Lavish Editor session found for this file", "VALIDATION_ERROR", [
+        "Re-run `lavish-axi poll <html-file>` without --ack to check session state",
+      ]);
+    }
+    if (errBody?.code === "STALE_DELIVERY_ID") {
+      throw new AxiError("--ack delivery_id does not match the pending delivery", "VALIDATION_ERROR", [
+        "Re-run `lavish-axi poll <html-file>` without --ack to receive the current delivery_id",
+      ]);
+    }
     throw new AxiError(`Lavish Editor request failed: ${response.status}`, "SERVER_ERROR");
   }
   return response.json();
 }
 
-function serverConnectionError() {
+function serverConnectionError(
+  retrySuggestion = "Re-run the last `lavish-axi poll <html-file>` command after the server is healthy",
+) {
   return new AxiError("Lavish Editor server connection failed", "SERVER_ERROR", [
     "Run `lavish-axi server --verbose` or inspect `~/.lavish-axi/server.log` (`LAVISH_AXI_STATE_DIR/server.log` when set) for server startup or crash diagnostics",
-    "Re-run the last `lavish-axi poll <html-file>` command after the server is healthy",
+    retrySuggestion,
   ]);
 }
 
@@ -1045,13 +1108,13 @@ export function getCommandHelp(command, { agent = "generic" } = {}) {
 }
 
 function createTopLevelHelp({ agent = "generic" } = {}) {
-  return `lavish-axi - Lavish Editor AXI\n\nUsage:\n  lavish-axi\n  lavish-axi <html-file> [--no-open] [--no-gate] [--reopen]\n  lavish-axi poll <html-file> [--agent-reply "..."]\n  lavish-axi end <html-file>\n  lavish-axi export <html-file> [--out <path>]\n  lavish-axi share <html-file> [--password <pw>] [--token <t>]\n  lavish-axi stop\n  lavish-axi playbook [playbook_id]\n  lavish-axi design\n  lavish-axi setup hooks\n\n${DESIGN_SYSTEM_HINT}\n\nNote: poll long-polls indefinitely by default until the user sends feedback, ends the session, or the browser reports fresh layout_warnings, staying silent while it waits - never kill it. Fix and re-check fresh error-severity layout_warnings before involving the human; persistent or low-severity findings may be surfaced with a note when the cause is not obvious. Do not pass --timeout-ms during normal agent use; it is for tests and debugging only. ${pollExecutionGuidance({ agent })} When the user ends a session from the browser, stop polling and do not reopen it uninvited - pass --reopen to <html-file> only when the user asks for further review or something important needs their visual attention.\n\n`;
+  return `lavish-axi - Lavish Editor AXI\n\nUsage:\n  lavish-axi\n  lavish-axi <html-file> [--no-open] [--no-gate] [--reopen]\n  lavish-axi poll <html-file> [--ack <delivery-id>] [--agent-reply "..."]\n  lavish-axi end <html-file>\n  lavish-axi export <html-file> [--out <path>]\n  lavish-axi share <html-file> [--password <pw>] [--token <t>]\n  lavish-axi stop\n  lavish-axi playbook [playbook_id]\n  lavish-axi design\n  lavish-axi setup hooks\n\n${DESIGN_SYSTEM_HINT}\n\nNote: poll long-polls indefinitely by default until the user sends feedback, ends the session, or the browser reports fresh layout_warnings, staying silent while it waits - never kill it. Feedback is redelivered until the agent processes it and acknowledges its delivery_id on the next poll. Fix and re-check fresh error-severity layout_warnings before involving the human; persistent or low-severity findings may be surfaced with a note when the cause is not obvious. Do not pass --timeout-ms during normal agent use; it is for tests and debugging only. ${pollExecutionGuidance({ agent })} When the user ends a session from the browser, acknowledge final feedback, then stop polling and do not reopen it uninvited - pass --reopen to <html-file> only when the user asks for further review or something important needs their visual attention.\n\n`;
 }
 
 function createCommandHelp({ agent = "generic" } = {}) {
   return {
     open: `Usage: lavish-axi <html-file> [--no-open] [--no-gate] [--reopen]\n\nOpen or resume a Lavish Editor review session for an HTML artifact. Use --no-open when you need to ensure the server/session exists without opening another browser window. Use --no-gate to skip the open-time layout curtain for this browser open. If the user explicitly ended the session from the browser, this refuses to reopen it and returns guidance instead - pass --reopen to force it open when the user asks for further review or something important needs their visual attention. Sessions ended by the agent (\`lavish-axi end\`) reopen normally without the flag.\n`,
-    poll: `Usage: lavish-axi poll <html-file> [--agent-reply "..."]\n\nThis command long-polls indefinitely for queued user prompts and browser-reported layout_warnings, then returns them to the agent. It stays silent while it waits - that is normal, never kill it. Fix and re-check fresh error-severity layout_warnings before involving the human; persistent or low-severity findings may be surfaced with a note when the cause is not obvious. Do not pass --timeout-ms during normal agent use; it is for tests and debugging only. ${pollExecutionGuidance({ waitForBackground: true, agent })} Use --agent-reply after applying prior feedback to display your response in Lavish Editor before waiting again. When status is ended, stop polling and do not reopen the session uninvited - deliver remaining updates directly in this conversation instead.\n`,
+    poll: `Usage: lavish-axi poll <html-file> [--ack <delivery-id>] [--agent-reply "..."]\n\nThis command long-polls indefinitely for queued user prompts and browser-reported layout_warnings, then returns them to the agent. Feedback is redelivered until you process it and pass its delivery_id with --ack on the next poll. It stays silent while it waits - that is normal, never kill it. Fix and re-check fresh error-severity layout_warnings before involving the human; persistent or low-severity findings may be surfaced with a note when the cause is not obvious. Do not pass --timeout-ms during normal agent use; it is for tests and debugging only. ${pollExecutionGuidance({ waitForBackground: true, agent })} Use --agent-reply after applying prior feedback to display your response in Lavish Editor before waiting again. When status is ended, stop polling and do not reopen the session uninvited - deliver remaining updates directly in this conversation instead.\n`,
     end: `Usage: lavish-axi end <html-file>\n\nEnd a Lavish Editor session as the agent. A session ended this way still reopens normally on the next \`lavish-axi <html-file>\`, unlike a user ending it from the browser, which requires --reopen.\n`,
     export: `Usage: lavish-axi export <html-file> [--out <path>]\n\nWrite a portable copy of an artifact: one HTML file with its LOCAL assets inlined (relative-path stylesheets, scripts, images, and fonts become inline <style>/<script> blocks and data URIs). Remote CDN/font references (https URLs) are left as links for the browser to load, so the file needs network to render those. Lavish makes no outbound requests - it only reads local files, confined to the artifact's directory. Defaults to writing <name>.export.html next to the source; pass --out to choose a path. The Lavish annotation SDK is never included in an export.\n`,
     share: `Usage: lavish-axi share <html-file> [--password <pw>] [--token <t>]\n\nPublish the artifact on ht-ml.app (https://ht-ml.app), a third-party hosting service not part of Lavish, and print a visitable URL. Shares are PUBLIC by default: anyone with the link can open the page, and it may be indexed or scraped. Pass --password to publish a PRIVATE password-protected page; viewers must supply the password to view. Builds the same local-inlined HTML as 'export' (local assets inlined; remote CDN/font URLs left as links and are not blocked by CSP on ht-ml.app, but still load over the viewer's network), then POSTs it to ht-ml.app's /v1 API. Creating a site needs no account or API key. The response includes the url plus a secret update_key (shown once) for updating or deleting the page later. Set LAVISH_AXI_HTML_APP_TOKEN (or pass --token) to attach an optional bearer token; it is never required. The annotation SDK is never included.\n`,
